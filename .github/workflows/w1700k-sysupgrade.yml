@@ -1,0 +1,135 @@
+name: Build W1700K UBI sysupgrade
+
+'on':
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: Branch in zalatnaicsongor/OpenW1700k
+        required: true
+        default: ubi2
+        type: string
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch the selected source branch
+        id: source
+        env:
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          git clone --depth 1 --single-branch --no-tags --branch="$SOURCE_BRANCH" \
+            https://github.com/zalatnaicsongor/OpenW1700k.git openwrt
+          test "$(git -C openwrt symbolic-ref --short HEAD)" = "$SOURCE_BRANCH"
+          sha="$(git -C openwrt rev-parse HEAD)"
+          git -C openwrt checkout --detach "$sha"
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'Source commit: [%s](https://github.com/zalatnaicsongor/OpenW1700k/commit/%s)\n\n' \
+            "$sha" "$sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib gettext \
+            git jq libelf-dev libncurses-dev libssl-dev python3 \
+            python3-pyelftools python3-setuptools rsync swig time \
+            u-boot-tools unzip wget xsltproc zlib1g-dev zstd
+          df -h .
+
+      - name: Configure the W1700K UBI target
+        working-directory: openwrt
+        run: |
+          umask 022
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          {
+            echo 'Feed revisions:'
+            for feed in feeds/*; do
+              [[ -d "$feed/.git" || -f "$feed/.git" ]] || continue
+              printf -- '- `%s`: `%s`\n' "${feed##*/}" "$(git -C "$feed" rev-parse HEAD)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          cat > .config <<'CONFIG'
+          CONFIG_TARGET_airoha=y
+          CONFIG_TARGET_airoha_an7581=y
+          CONFIG_TARGET_airoha_an7581_DEVICE_gemtek_w1700k-ubi=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
+          # CONFIG_TARGET_ROOTFS_TARGZ is not set
+          # CONFIG_ALL_KMODS is not set
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-app-airoha-flowsense=y
+          CONFIG_PACKAGE_luci-app-airoha-npu=y
+          CONFIG_PACKAGE_luci-app-mlo=y
+          CONFIG_PACKAGE_luci-app-w1700k-fancontrol=y
+          CONFIG_PACKAGE_luci-app-wifi7=y
+          CONFIG_PACKAGE_luci-app-irqbalance=y
+          CONFIG_PACKAGE_irqbalance=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_iperf3=y
+          CONFIG_PACKAGE_jq=y
+          CONFIG_PACKAGE_nano=y
+          # CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+          CONFIG_PACKAGE_wpad-openssl=y
+          CONFIG
+          make defconfig
+          grep -qx 'CONFIG_TARGET_airoha_an7581_DEVICE_gemtek_w1700k-ubi=y' .config
+          grep -qx 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' .config
+          for pkg in luci luci-app-airoha-flowsense luci-app-airoha-npu luci-app-mlo \
+            luci-app-w1700k-fancontrol luci-app-wifi7 wpad-openssl; do
+            grep -qx "CONFIG_PACKAGE_$pkg=y" .config || {
+              echo "::error::Required runtime package $pkg was not selected"
+              exit 1
+            }
+          done
+
+      - name: Compile OpenWrt
+        working-directory: openwrt
+        run: |
+          umask 022
+          make -j8 download ARTIFACTS=
+          make -j"$(nproc)" V=s ARTIFACTS=
+
+      - name: Verify the single sysupgrade image
+        id: image
+        working-directory: openwrt
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          shopt -s nullglob
+          images=(bin/targets/airoha/an7581/*gemtek_w1700k-ubi-squashfs-sysupgrade.itb)
+          if [[ ${#images[@]} != 1 || ! -s "${images[0]:-}" ]]; then
+            echo '::error::Expected exactly one nonempty W1700K UBI squashfs sysupgrade ITB'
+            exit 1
+          fi
+          image="${images[0]}"
+          dumpimage -l "$image"
+          staging_dir/host/bin/fwtool -i "$RUNNER_TEMP/w1700k-image.json" "$image"
+          jq -e '(.new_supported_devices // .supported_devices) |
+            index("gemtek,w1700k-ubi") != null' "$RUNNER_TEMP/w1700k-image.json"
+
+          name="w1700k-ubi-${SOURCE_SHA:0:12}-sysupgrade.itb"
+          mkdir -p "$GITHUB_WORKSPACE/artifact"
+          install -m 0644 "$image" "$GITHUB_WORKSPACE/artifact/$name"
+          printf 'path=artifact/%s\n' "$name" >> "$GITHUB_OUTPUT"
+          sum="$(sha256sum "$GITHUB_WORKSPACE/artifact/$name")"
+          printf '\nFirmware: `%s`\n\nSHA-256: `%s`\n' "$name" "${sum%% *}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the raw sysupgrade ITB only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: ${{ steps.image.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
