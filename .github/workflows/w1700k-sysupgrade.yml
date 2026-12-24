@@ -1,4 +1,4 @@
-name: Build W1700K UBI sysupgrade
+name: Build W1700K UBI sysupgrade (fastbuild)
 
 'on':
   workflow_dispatch:
@@ -9,83 +9,195 @@ name: Build W1700K UBI sysupgrade
         default: ubi2
         type: string
 
-permissions: {}
+permissions:
+  contents: read
+
+concurrency:
+  group: w1700k-fastbuild
+  cancel-in-progress: false
+
+env:
+  BUILDER_IMAGE: ghcr.io/w1700k/fastbuild_base:base-builder-ubi2
+  SEED_IMAGE: ghcr.io/w1700k/fastbuild_base:base-bldcache-ubi2
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
     defaults:
       run:
         shell: bash
     steps:
-      - name: Fetch the selected source branch
+      - name: Checkout the builder profiles
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Pull upstream ARM fastbuild base
+        id: base
+        env:
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+        run: |
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          source_sha="$(git ls-remote --heads https://github.com/zalatnaicsongor/OpenW1700k.git "refs/heads/$SOURCE_BRANCH" | cut -f1)"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          printf 'source_sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
+          mkdir -p ghcache stcache dlcache openwrt_bin
+          docker pull --platform linux/arm64 "$BUILDER_IMAGE"
+          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$BUILDER_IMAGE")"
+          docker image inspect --format '{{.Architecture}}' "$BUILDER_IMAGE" | grep -qx arm64
+          seed_digest="$(docker buildx imagetools inspect "$SEED_IMAGE" | awk '$1=="Digest:" && !seen {print $2; seen=1}')"
+          [[ "$seed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          seed_pinned="${SEED_IMAGE%:*}@$seed_digest"
+          key="$({ echo "$digest"; echo "$seed_digest"; sha256sum user/ubi2/config.diff .github/workflows/w1700k-sysupgrade.yml; } | sha256sum | cut -d' ' -f1)"
+          printf 'key=%s\nseed=%s\n' "$key" "$seed_pinned" >> "$GITHUB_OUTPUT"
+          printf 'Fastbuild base: `%s`\n\nFastbuild seed: `%s`\n\n' "$digest" "$seed_pinned" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore compatible staging cache
+        id: stage_cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: stcache
+          key: 'fastbuild-ubi2-arm64-${{ steps.base.outputs.key }}-${{ steps.base.outputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}'
+          restore-keys: 'fastbuild-ubi2-arm64-${{ steps.base.outputs.key }}-${{ steps.base.outputs.source_sha }}-'
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: ghcache
+          key: 'fastbuild-ubi2-ccache-${{ steps.base.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}'
+          restore-keys: 'fastbuild-ubi2-ccache-${{ steps.base.outputs.key }}-'
+
+      - name: Restore source downloads
+        id: downloads
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: dlcache
+          key: 'fastbuild-ubi2-dl-${{ github.run_id }}-${{ github.run_attempt }}'
+          restore-keys: 'fastbuild-ubi2-dl-'
+
+      - name: Seed missing caches from upstream fastbuild
+        env:
+          SEED_PINNED: ${{ steps.base.outputs.seed }}
+        run: |
+          missing=()
+          for cache in ghcache stcache dlcache; do
+            [[ -n "$(ls -A "$cache")" ]] || missing+=("$cache")
+          done
+          if (( ${#missing[@]} )); then
+            docker pull --platform linux/arm64 "$SEED_PINNED"
+            docker image inspect --format '{{.Architecture}}' "$SEED_PINNED" | grep -qx arm64
+            base_date="$(docker image inspect --format '{{.Created}}' "$BUILDER_IMAGE")"
+            seed_date="$(docker image inspect --format '{{.Created}}' "$SEED_PINNED")"
+            base_epoch="$(date -d "$base_date" +%s)"
+            seed_epoch="$(date -d "$seed_date" +%s)"
+            delta=$(( seed_epoch - base_epoch ))
+            # A publishing race can briefly expose the base and seed from different runs.
+            if (( delta < -7200 || delta > 7200 )); then
+              echo '::error::Upstream base/cache generations differ; retry after the current upstream update finishes.'
+              exit 1
+            fi
+            seed_digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$SEED_PINNED")"
+            printf 'Fastbuild seed: `%s`\n\n' "$seed_digest" >> "$GITHUB_STEP_SUMMARY"
+            docker create --name CA "$SEED_PINNED" >/dev/null
+            trap 'docker rm -f CA >/dev/null 2>&1 || true; docker image rm "$SEED_PINNED" >/dev/null 2>&1 || true' EXIT
+            docker export CA | tar --no-same-owner -x -C . "${missing[@]}"
+          else
+            echo 'Restored all three fastbuild caches from this repository.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          for cache in ghcache stcache dlcache; do
+            [[ -n "$(ls -A "$cache")" ]] || { echo "::error::Missing fastbuild cache $cache"; exit 1; }
+          done
+          df -h .
+
+      - name: Start upstream builder
+        run: |
+          docker run -dt --name DK \
+            -v "$PWD/user:/bld/user:ro" \
+            -v "$PWD/openwrt_bin:/bld/openwrt_bin" \
+            -v "$PWD/ghcache:/ghcache" -v "$PWD/stcache:/stcache" -v "$PWD/dlcache:/dlcache" \
+            "$BUILDER_IMAGE"
+
+      - name: Fetch and prepare our OpenWrt source
         id: source
         env:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
-          GIT_TERMINAL_PROMPT: '0'
+          SOURCE_SHA: ${{ steps.base.outputs.source_sha }}
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
-          git clone --depth 1 --single-branch --no-tags --branch="$SOURCE_BRANCH" \
-            https://github.com/zalatnaicsongor/OpenW1700k.git openwrt
-          test "$(git -C openwrt symbolic-ref --short HEAD)" = "$SOURCE_BRANCH"
-          sha="$(git -C openwrt rev-parse HEAD)"
-          git -C openwrt checkout --detach "$sha"
-          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
-          printf 'Source commit: [%s](https://github.com/zalatnaicsongor/OpenW1700k/commit/%s)\n\n' \
-            "$sha" "$sha" >> "$GITHUB_STEP_SUMMARY"
+          docker exec -u 0 -i -e SOURCE_BRANCH -e SOURCE_SHA DK bash -euo pipefail <<'DKR'
+          export GIT_TERMINAL_PROMPT=0
+          cd /bld/openwrt
+          git config --global --add safe.directory /bld/openwrt
+          base_sha="$(git rev-parse HEAD)"
+          git remote set-url origin https://github.com/zalatnaicsongor/OpenW1700k.git
+          git fetch --force --no-tags origin "+refs/heads/$SOURCE_BRANCH:refs/remotes/origin/$SOURCE_BRANCH"
+          sha="$(git rev-parse "refs/remotes/origin/$SOURCE_BRANCH")"
+          if [[ "$sha" != "$SOURCE_SHA" ]]; then
+            echo '::error::Source branch moved during preparation; re-run to use its new head.'
+            exit 1
+          fi
+          git checkout --detach --force "$sha"
+          git reset --hard "$sha"
+          # Remove stale source-tree overlays/stamps from the container; bind-mounted caches are elsewhere.
+          git clean -dffx
+          mountpoint /bld/openwrt_bin
+          mountpoint /stcache
+          mountpoint /ghcache
+          mountpoint /dlcache
+          ln -s /bld/openwrt_bin bin
+          ln -s /dlcache dl
+          ln -s /stcache staging_dir
 
-      - name: Install host build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang flex bison g++ gawk gcc-multilib gettext \
-            git jq libelf-dev libncurses-dev libssl-dev python3 \
-            python3-pyelftools python3-setuptools rsync swig time \
-            u-boot-tools unzip wget xsltproc zlib1g-dev zstd
-          df -h .
+          # The seed's target sysroot includes package install stamps. Never trust these
+          # for a custom branch or source commit different from the seed's checkout.
+          if [[ "$SOURCE_BRANCH" != ubi2 || "$base_sha" != "$sha" ]]; then
+            echo 'Custom/changed source: invalidating target staging and package stamps.'
+            shopt -s nullglob
+            target_stage=(/stcache/target-*)
+            if (( ${#target_stage[@]} )); then rm -rf -- "${target_stage[@]}"; fi
+            rm -rf -- /stcache/hostpkg
+            # Keep native host tools and compiler only when their recipes/inputs match.
+            if ! git diff --quiet "$base_sha" "$sha" -- tools toolchain include scripts config Makefile rules.mk Config.in target/linux/generic target/linux/airoha/Makefile target/linux/airoha/an7581/target.mk; then
+              echo 'Host/toolchain inputs changed; rebuilding native tools and toolchain.'
+              toolchain_stage=(/stcache/toolchain-*)
+              if (( ${#toolchain_stage[@]} )); then rm -rf -- "${toolchain_stage[@]}"; fi
+              rm -rf -- /stcache/host /stcache/hostpkg
+            fi
+          fi
 
-      - name: Configure the W1700K UBI target
-        working-directory: openwrt
-        run: |
-          umask 022
+          # Always use the selected source's feed configuration, not upstream release feed URLs/vermagic.
+          if [[ ! -f feeds.conf ]]; then cp feeds.conf.default feeds.conf; fi
+          cp feeds.conf /tmp/feeds.bak
           ./scripts/feeds update -a
           ./scripts/feeds install -a
-          {
-            echo 'Feed revisions:'
-            for feed in feeds/*; do
-              [[ -d "$feed/.git" || -f "$feed/.git" ]] || continue
-              printf -- '- `%s`: `%s`\n' "${feed##*/}" "$(git -C "$feed" rev-parse HEAD)"
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
+          mv /tmp/feeds.bak feeds.conf
 
-          cat > .config <<'CONFIG'
-          CONFIG_TARGET_airoha=y
-          CONFIG_TARGET_airoha_an7581=y
-          CONFIG_TARGET_airoha_an7581_DEVICE_gemtek_w1700k-ubi=y
-          CONFIG_TARGET_ROOTFS_SQUASHFS=y
-          # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
-          # CONFIG_TARGET_ROOTFS_TARGZ is not set
-          # CONFIG_ALL_KMODS is not set
-          CONFIG_PACKAGE_luci=y
-          CONFIG_PACKAGE_luci-app-airoha-flowsense=y
-          CONFIG_PACKAGE_luci-app-airoha-npu=y
-          CONFIG_PACKAGE_luci-app-mlo=y
-          CONFIG_PACKAGE_luci-app-w1700k-fancontrol=y
-          CONFIG_PACKAGE_luci-app-wifi7=y
-          CONFIG_PACKAGE_luci-app-irqbalance=y
-          CONFIG_PACKAGE_irqbalance=y
-          CONFIG_PACKAGE_curl=y
-          CONFIG_PACKAGE_ethtool=y
-          CONFIG_PACKAGE_iperf3=y
-          CONFIG_PACKAGE_jq=y
-          CONFIG_PACKAGE_nano=y
-          # CONFIG_PACKAGE_wpad-basic-mbedtls is not set
-          CONFIG_PACKAGE_wpad-openssl=y
+          cp /bld/user/ubi2/config.diff .config
+          # Retain upstream fastbuild's profile (including all kmods for staging compatibility),
+          # but don't offer attended upgrades from somebody else's published artifacts.
+          sed -i -E '/^CONFIG_PACKAGE_(attendedsysupgrade-common|luci-app-attendedsysupgrade|owut)=[ym]$/d' .config
+          cat >> .config <<'CONFIG'
+          # CONFIG_PACKAGE_attendedsysupgrade-common is not set
+          # CONFIG_PACKAGE_luci-app-attendedsysupgrade is not set
+          # CONFIG_PACKAGE_owut is not set
+          CONFIG_CCACHE_DIR="/ghcache"
           CONFIG
+          install -D /bld/user/default/files/998-single-wiphy.patch feeds/luci/modules/luci-mod-status/patches/998-single-wiphy.patch
+          install -D /bld/user/default/files/010-monitor-check-pcap-return-values.patch feeds/packages/net/usteer/patches/010-monitor-check-pcap-return-values.patch
+          # Preserve the upstream dashboard fix, not its release-fetch CGI or ASU webpage.
+          if [[ -d feeds/luci/modules/luci-mod-dashboard ]]; then
+            find feeds/luci/modules/luci-mod-dashboard -name 10_router.js -exec sed -i 's/router\.model\.value/router.release.value/' {} +
+          fi
+
+          umask 022
           make defconfig
           grep -qx 'CONFIG_TARGET_airoha_an7581_DEVICE_gemtek_w1700k-ubi=y' .config
           grep -qx 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' .config
+          grep -qx 'CONFIG_CCACHE=y' .config
           for pkg in luci luci-app-airoha-flowsense luci-app-airoha-npu luci-app-mlo \
             luci-app-w1700k-fancontrol luci-app-wifi7 wpad-openssl; do
             grep -qx "CONFIG_PACKAGE_$pkg=y" .config || {
@@ -93,37 +205,52 @@ jobs:
               exit 1
             }
           done
+          DKR
+          sha="$(docker exec -u 0 DK git -C /bld/openwrt rev-parse HEAD)"
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'Source commit: [%s](https://github.com/zalatnaicsongor/OpenW1700k/commit/%s)\n\n' \
+            "$sha" "$sha" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Fresh source and build directory; custom/changed revisions rebuild target staging while retaining matching toolchain and compiler/download caches.\n\n' >> "$GITHUB_STEP_SUMMARY"
+          docker exec -u 0 DK bash -c 'cd /bld/openwrt; for feed in feeds/*; do if [[ -e "$feed/.git" ]]; then printf "%s: %s\n" "${feed##*/}" "$(git -C "$feed" rev-parse HEAD)"; fi; done; printf "\nmt76 source pin:\n"; grep -E "^PKG_SOURCE_(URL|DATE|VERSION)[[:space:]]*[:?+]?=" package/kernel/mt76/Makefile || true' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Compile OpenWrt
-        working-directory: openwrt
+      - name: Fastbuild OpenWrt
         run: |
+          docker exec -u 0 -i DK bash -euo pipefail <<'DKR'
+          cd /bld/openwrt
           umask 022
+          export TAR_OPTIONS="--no-same-permissions" FORCE_UNSAFE_CONFIGURE=1
+          export CCACHE_NOHASHDIR=true CCACHE_COMPILERCHECK=content CCACHE_NODIRECT=1
           make -j8 download ARTIFACTS=
-          make -j"$(nproc)" V=s ARTIFACTS=
+          # Use the warmed toolchain, downloads and compiler cache. ARTIFACTS= excludes auxiliary boot artifacts.
+          if ! make -j"$(($(nproc)+1))" V=c ARTIFACTS=; then
+            make -j1 V=s ARTIFACTS=
+          fi
+          staging_dir/host/bin/ccache -d /ghcache -sz || true
+          DKR
 
       - name: Verify the single sysupgrade image
         id: image
-        working-directory: openwrt
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
           shopt -s nullglob
-          images=(bin/targets/airoha/an7581/*gemtek_w1700k-ubi-squashfs-sysupgrade.itb)
+          images=(openwrt_bin/targets/airoha/an7581/*gemtek_w1700k-ubi-squashfs-sysupgrade.itb)
           if [[ ${#images[@]} != 1 || ! -s "${images[0]:-}" ]]; then
             echo '::error::Expected exactly one nonempty W1700K UBI squashfs sysupgrade ITB'
             exit 1
           fi
           image="${images[0]}"
-          dumpimage -l "$image"
-          staging_dir/host/bin/fwtool -i "$RUNNER_TEMP/w1700k-image.json" "$image"
+          internal="/bld/$image"
+          docker exec -u 0 DK /bld/openwrt/staging_dir/host/bin/mkimage -l "$internal"
+          docker exec -u 0 DK /bld/openwrt/staging_dir/host/bin/fwtool -i /tmp/w1700k-image.json "$internal"
+          docker cp DK:/tmp/w1700k-image.json "$RUNNER_TEMP/w1700k-image.json"
           jq -e '(.new_supported_devices // .supported_devices) |
             index("gemtek,w1700k-ubi") != null' "$RUNNER_TEMP/w1700k-image.json"
-
           name="w1700k-ubi-${SOURCE_SHA:0:12}-sysupgrade.itb"
-          mkdir -p "$GITHUB_WORKSPACE/artifact"
-          install -m 0644 "$image" "$GITHUB_WORKSPACE/artifact/$name"
+          mkdir -p artifact
+          install -m 0644 "$image" "artifact/$name"
           printf 'path=artifact/%s\n' "$name" >> "$GITHUB_OUTPUT"
-          sum="$(sha256sum "$GITHUB_WORKSPACE/artifact/$name")"
+          sum="$(sha256sum "artifact/$name")"
           printf '\nFirmware: `%s`\n\nSHA-256: `%s`\n' "$name" "${sum%% *}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the raw sysupgrade ITB only
@@ -133,3 +260,31 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+      - name: Make successful caches readable by the runner
+        run: sudo chown -R "$(id -u):$(id -g)" ghcache stcache dlcache
+
+      - name: Save staging cache to this repository
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: stcache
+          key: 'fastbuild-ubi2-arm64-${{ steps.base.outputs.key }}-${{ steps.base.outputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}'
+
+      - name: Save compiler cache to this repository
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: ghcache
+          key: 'fastbuild-ubi2-ccache-${{ steps.base.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}'
+
+      - name: Save source downloads to this repository
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: dlcache
+          key: 'fastbuild-ubi2-dl-${{ github.run_id }}-${{ github.run_attempt }}'
+
+      - name: Remove build container
+        if: always()
+        run: docker rm -f DK >/dev/null 2>&1 || true
