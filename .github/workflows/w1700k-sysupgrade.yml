@@ -3,13 +3,13 @@ name: Build W1700K UBI sysupgrade (fastbuild)
 'on':
   push:
     branches:
-      - 'build/txfree-pressure-fix-83dc0b3'
+      - 'build/l2-vlan-a5531985'
 
 permissions:
   contents: read
 
 concurrency:
-  group: w1700k-fastbuild-txfree-pressure-fix
+  group: w1700k-fastbuild-l2-vlan
   cancel-in-progress: false
 
 env:
@@ -32,11 +32,11 @@ jobs:
       - name: Pull upstream ARM fastbuild base
         id: base
         env:
-          SOURCE_BRANCH: ubi2-experimental-txfree-pressure-fix
+          SOURCE_BRANCH: ubi2-experimental-l2-vlan
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
           source_sha="$(git ls-remote --heads https://github.com/zalatnaicsongor/OpenW1700k.git "refs/heads/$SOURCE_BRANCH" | cut -f1)"
-          [[ "$source_sha" == "83dc0b3ea83f9173bfa5af5f36443fd8f7c23c5a" ]]
+          [[ "$source_sha" == "a5531985c3268445733423598669cfab3953c236" ]]
           printf 'source_sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
           mkdir -p ghcache stcache dlcache openwrt_bin
           docker pull --platform linux/arm64 "$BUILDER_IMAGE"
@@ -123,7 +123,7 @@ jobs:
       - name: Fetch and prepare our OpenWrt source
         id: source
         env:
-          SOURCE_BRANCH: ubi2-experimental-txfree-pressure-fix
+          SOURCE_BRANCH: ubi2-experimental-l2-vlan
           SOURCE_SHA: ${{ steps.base.outputs.source_sha }}
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
@@ -226,6 +226,28 @@ jobs:
           staging_dir/host/bin/ccache -d /ghcache -sz || true
           DKR
 
+      - name: Test the actual prepared VLAN bridge and mt76 source
+        run: |
+          docker exec -u 0 -i DK bash -euo pipefail <<'DKR'
+          cd /bld/openwrt
+          shopt -s nullglob
+          kdirs=(build_dir/target-*/linux-airoha_an7581/linux-*/net/bridge/br_fdb.c)
+          mdirs=(build_dir/target-*/linux-airoha_an7581/mt76-*/mt7996/mac.c)
+          [[ ${#kdirs[@]} == 1 && ${#mdirs[@]} == 1 ]]
+          kernel=${kdirs[0]%/net/bridge/br_fdb.c}
+          mt=${mdirs[0]%/mt7996/mac.c}
+          tests=scripts/testing
+          export CC=cc PYTHONDONTWRITEBYTECODE=1
+          python3 "$tests/airoha-ap-bridge-policy.py" "$kernel"
+          python3 "$tests/airoha-vlan-probe-host.py" "$kernel"
+          python3 "$tests/test-airoha-vlan-probe.py"
+          python3 "$tests/test-airoha-vlan-capture.py"
+          python3 "$tests/mt76-npu-rx-sync-test.py" "$mt"
+          python3 "$tests/mt76-npu-inline-txwi.py" "$mt"
+          python3 "$tests/mt76-npu-rx-batch-test.py" "$mt"
+          python3 "$tests/mt7996-txfree-pressure-policy.py" "$mt"
+          DKR
+
       - name: Verify the single sysupgrade image
         id: image
         env:
@@ -254,7 +276,7 @@ jobs:
       - name: Record this build's inputs and installed packages
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
-          SOURCE_BRANCH: ubi2-experimental-txfree-pressure-fix
+          SOURCE_BRANCH: ubi2-experimental-l2-vlan
           BUILDER_SHA: ${{ github.sha }}
           BASE_PINNED: ${{ steps.base.outputs.base }}
           SEED_PINNED: ${{ steps.base.outputs.seed }}
@@ -266,6 +288,11 @@ jobs:
             < scripts/build-record.py
           docker cp DK:/tmp/w1700k-build-record build-record
           (cd artifact && sha256sum --check ../build-record/SHA256SUMS)
+          for pkg in airoha-ap-bridge kmod-mt7996e airoha-en7581-mt7996-npu-firmware; do
+            grep -q "^$pkg - " build-record/packages.manifest || {
+              echo "::error::Device image does not contain $pkg"; exit 1;
+            }
+          done
 
       - name: Upload the raw sysupgrade ITB only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
