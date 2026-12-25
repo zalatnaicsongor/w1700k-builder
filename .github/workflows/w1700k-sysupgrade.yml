@@ -336,7 +336,9 @@ jobs:
           cd /bld/openwrt
           umask 022
           export TAR_OPTIONS="--no-same-permissions" FORCE_UNSAFE_CONFIGURE=1
-          export CCACHE_NOHASHDIR=true CCACHE_COMPILERCHECK=content CCACHE_NODIRECT=1 CCACHE_SLOPPINESS= CCACHE_MAXSIZE=2G CCACHE_DIR=/ghcache
+          # Match upstream's level-9 ccache compression for new entries.
+          # Do not recompress the entire warmed cache after every build.
+          export CCACHE_NOHASHDIR=true CCACHE_COMPILERCHECK=content CCACHE_NODIRECT=1 CCACHE_SLOPPINESS= CCACHE_MAXSIZE=2G CCACHE_DIR=/ghcache CCACHE_COMPRESSLEVEL=9
           if [[ -x staging_dir/host/bin/ccache ]]; then staging_dir/host/bin/ccache -d /ghcache -z || true; fi
           time make -j8 download ARTIFACTS=
           # Use the warmed toolchain, downloads and compiler cache. ARTIFACTS= excludes auxiliary boot artifacts.
@@ -574,6 +576,11 @@ jobs:
 
       - name: Save matching native host/toolchain cache
         if: steps.result.outputs.cache-hit != 'true' && steps.host_cache.outputs.cache-hit != 'true'
+        # Upstream now compresses host staging at level 9. The compiler-cache
+        # entries and downloads are already compressed, so do not spend extra
+        # CPU recompressing those archives at the same higher level.
+        env:
+          ZSTD_CLEVEL: 9
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:
