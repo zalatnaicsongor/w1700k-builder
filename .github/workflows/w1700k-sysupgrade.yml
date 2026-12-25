@@ -4,16 +4,38 @@ name: Build W1700K UBI sysupgrade (fastbuild)
   workflow_dispatch:
     inputs:
       source_branch:
-        description: Branch in zalatnaicsongor/OpenW1700k
+        description: Source branch label in zalatnaicsongor/OpenW1700k
         required: true
         default: ubi2
+        type: string
+      source_sha:
+        description: Exact reviewed OpenWrt commit (40 hex)
+        required: true
+        type: string
+      source_tree:
+        description: Exact reviewed OpenWrt tree (40 hex)
+        required: true
+        type: string
+      test_profile:
+        description: Required validation suite (match reviewed source)
+        required: true
+        type: choice
+        options:
+          - stock
+          - l2-vlan
+          - rebased
+          - diagnostics
+      feeds_lock:
+        description: Optional JSON object of feed names to exact commit SHAs (empty resolves once)
+        required: false
+        default: ''
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: w1700k-fastbuild
+  group: w1700k-fastbuild-${{ inputs.source_sha }}
   cancel-in-progress: false
 
 env:
@@ -22,6 +44,7 @@ env:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
     defaults:
@@ -37,11 +60,13 @@ jobs:
         id: base
         env:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_TREE: ${{ inputs.source_tree }}
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
-          source_sha="$(git ls-remote --heads https://github.com/zalatnaicsongor/OpenW1700k.git "refs/heads/$SOURCE_BRANCH" | cut -f1)"
-          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
-          printf 'source_sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
+          # Deliberately immutable even if the experimental branch moves.
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          printf 'source_sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
           mkdir -p ghcache stcache dlcache openwrt_bin
           docker pull --platform linux/arm64 "$BUILDER_IMAGE"
           digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$BUILDER_IMAGE")"
@@ -49,98 +74,43 @@ jobs:
           seed_digest="$(docker buildx imagetools inspect "$SEED_IMAGE" | awk '$1=="Digest:" && !seen {print $2; seen=1}')"
           [[ "$seed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           seed_pinned="${SEED_IMAGE%:*}@$seed_digest"
-          key="$({ echo "$digest"; echo "$seed_digest"; sha256sum user/ubi2/config.diff .github/workflows/w1700k-sysupgrade.yml; } | sha256sum | cut -d' ' -f1)"
-          printf 'key=%s\nbase=%s\nseed=%s\n' "$key" "$digest" "$seed_pinned" >> "$GITHUB_OUTPUT"
+          [[ "$digest" =~ ^ghcr\.io/w1700k/fastbuild_base@sha256:[0-9a-f]{64}$ ]]
+          printf 'base=%s\nseed=%s\n' "$digest" "$seed_pinned" >> "$GITHUB_OUTPUT"
           printf 'Fastbuild base: `%s`\n\nFastbuild seed: `%s`\n\n' "$digest" "$seed_pinned" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Restore compatible staging cache
-        id: stage_cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        continue-on-error: true
-        with:
-          path: stcache
-          key: 'fastbuild-ubi2-arm64-${{ steps.base.outputs.key }}-${{ steps.base.outputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}'
-          restore-keys: 'fastbuild-ubi2-arm64-${{ steps.base.outputs.key }}-${{ steps.base.outputs.source_sha }}-'
-
-      - name: Restore compiler cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        continue-on-error: true
-        with:
-          path: ghcache
-          key: 'fastbuild-ubi2-ccache-${{ steps.base.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}'
-          restore-keys: 'fastbuild-ubi2-ccache-${{ steps.base.outputs.key }}-'
-
-      - name: Restore source downloads
-        id: downloads
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        continue-on-error: true
-        with:
-          path: dlcache
-          key: 'fastbuild-ubi2-dl-${{ github.run_id }}-${{ github.run_attempt }}'
-          restore-keys: 'fastbuild-ubi2-dl-'
-
-      - name: Seed missing caches from upstream fastbuild
-        id: seed
+      - name: Start the pinned builder
         env:
-          SEED_PINNED: ${{ steps.base.outputs.seed }}
-        run: |
-          missing=()
-          for cache in ghcache stcache dlcache; do
-            [[ -n "$(ls -A "$cache")" ]] || missing+=("$cache")
-          done
-          if (( ${#missing[@]} )); then
-            echo 'used=true' >> "$GITHUB_OUTPUT"
-            docker pull --platform linux/arm64 "$SEED_PINNED"
-            docker image inspect --format '{{.Architecture}}' "$SEED_PINNED" | grep -qx arm64
-            base_date="$(docker image inspect --format '{{.Created}}' "$BUILDER_IMAGE")"
-            seed_date="$(docker image inspect --format '{{.Created}}' "$SEED_PINNED")"
-            base_epoch="$(date -d "$base_date" +%s)"
-            seed_epoch="$(date -d "$seed_date" +%s)"
-            delta=$(( seed_epoch - base_epoch ))
-            # A publishing race can briefly expose the base and seed from different runs.
-            if (( delta < -7200 || delta > 7200 )); then
-              echo '::error::Upstream base/cache generations differ; retry after the current upstream update finishes.'
-              exit 1
-            fi
-            seed_digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$SEED_PINNED")"
-            printf 'Fastbuild seed: `%s`\n\n' "$seed_digest" >> "$GITHUB_STEP_SUMMARY"
-            docker create --name CA "$SEED_PINNED" >/dev/null
-            trap 'docker rm -f CA >/dev/null 2>&1 || true; docker image rm "$SEED_PINNED" >/dev/null 2>&1 || true' EXIT
-            docker export CA | tar --no-same-owner -x -C . "${missing[@]}"
-          else
-            echo 'used=false' >> "$GITHUB_OUTPUT"
-            echo 'Restored all three fastbuild caches from this repository.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-          for cache in ghcache stcache dlcache; do
-            [[ -n "$(ls -A "$cache")" ]] || { echo "::error::Missing fastbuild cache $cache"; exit 1; }
-          done
-          df -h .
-
-      - name: Start upstream builder
+          BASE_PINNED: ${{ steps.base.outputs.base }}
         run: |
           docker run -dt --name DK \
             -v "$PWD/user:/bld/user:ro" \
             -v "$PWD/openwrt_bin:/bld/openwrt_bin" \
             -v "$PWD/ghcache:/ghcache" -v "$PWD/stcache:/stcache" -v "$PWD/dlcache:/dlcache" \
-            "$BUILDER_IMAGE"
+            "$BASE_PINNED"
 
       - name: Fetch and prepare our OpenWrt source
         id: source
         env:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           SOURCE_SHA: ${{ steps.base.outputs.source_sha }}
+          SOURCE_TREE: ${{ inputs.source_tree }}
+          FEEDS_LOCK: ${{ inputs.feeds_lock }}
+          TEST_PROFILE: ${{ inputs.test_profile }}
+          BASE_PINNED: ${{ steps.base.outputs.base }}
+          SEED_PINNED: ${{ steps.base.outputs.seed }}
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
-          docker exec -u 0 -i -e SOURCE_BRANCH -e SOURCE_SHA DK bash -euo pipefail <<'DKR'
+          docker exec -u 0 -i -e SOURCE_BRANCH -e SOURCE_SHA -e SOURCE_TREE -e FEEDS_LOCK -e TEST_PROFILE DK bash -euo pipefail <<'DKR'
           export GIT_TERMINAL_PROMPT=0
           cd /bld/openwrt
           git config --global --add safe.directory /bld/openwrt
           base_sha="$(git rev-parse HEAD)"
           git remote set-url origin https://github.com/zalatnaicsongor/OpenW1700k.git
-          git fetch --force --no-tags origin "+refs/heads/$SOURCE_BRANCH:refs/remotes/origin/$SOURCE_BRANCH"
-          sha="$(git rev-parse "refs/remotes/origin/$SOURCE_BRANCH")"
-          if [[ "$sha" != "$SOURCE_SHA" ]]; then
-            echo '::error::Source branch moved during preparation; re-run to use its new head.'
+          # Fetch the reviewed object, not the mutable branch head.
+          git fetch --no-tags origin "$SOURCE_SHA"
+          sha="$(git rev-parse FETCH_HEAD)"
+          if [[ "$sha" != "$SOURCE_SHA" || "$(git rev-parse "$sha^{tree}")" != "$SOURCE_TREE" ]]; then
+            echo '::error::Fetched source commit/tree does not match the reviewed pin.'
             exit 1
           fi
           git checkout --detach --force "$sha"
@@ -155,29 +125,73 @@ jobs:
           ln -s /dlcache dl
           ln -s /stcache staging_dir
 
-          # The seed's target sysroot includes package install stamps. Never trust these
-          # for a custom branch or source commit different from the seed's checkout.
-          if [[ "$SOURCE_BRANCH" != ubi2 || "$base_sha" != "$sha" ]]; then
-            echo 'Custom/changed source: invalidating target staging and package stamps.'
-            shopt -s nullglob
-            target_stage=(/stcache/target-*)
-            if (( ${#target_stage[@]} )); then rm -rf -- "${target_stage[@]}"; fi
-            rm -rf -- /stcache/hostpkg
-            # Keep native host tools and compiler only when their recipes/inputs match.
-            if ! git diff --quiet "$base_sha" "$sha" -- tools toolchain include scripts config Makefile rules.mk Config.in target/linux/generic target/linux/airoha/Makefile target/linux/airoha/an7581/target.mk; then
-              echo 'Host/toolchain inputs changed; rebuilding native tools and toolchain.'
-              toolchain_stage=(/stcache/toolchain-*)
-              if (( ${#toolchain_stage[@]} )); then rm -rf -- "${toolchain_stage[@]}"; fi
-              rm -rf -- /stcache/host /stcache/hostpkg
-            fi
+          case "$TEST_PROFILE" in
+            stock) [[ ! -e scripts/testing/airoha-ap-bridge-policy.py && ! -e scripts/testing/airoha-hw-diag.py ]] ;;
+            l2-vlan) [[ -f scripts/testing/airoha-ap-bridge-policy.py && ! -e scripts/testing/airoha-native-gdm4-hint.py && ! -e scripts/testing/airoha-hw-diag.py ]] ;;
+            rebased) [[ -f scripts/testing/airoha-native-gdm4-hint.py && ! -e scripts/testing/airoha-hw-diag.py ]] ;;
+            diagnostics) [[ -f scripts/testing/airoha-hw-diag.py && -f scripts/testing/airoha-npu-register-snapshot.py && -f scripts/testing/mt7996-wfdma-hw.py ]] ;;
+            *) echo '::error::Unknown validation profile'; exit 1 ;;
+          esac
+
+          # Seed compatibility is conservative. Reuse only toolchain/host staging
+          # from the matching upstream generation, never upstream target stamps.
+          echo no > /tmp/seed-host-compatible
+          if git diff --quiet "$base_sha" "$sha" -- tools toolchain include scripts config Makefile rules.mk Config.in target/linux/generic target/linux/airoha/Makefile target/linux/airoha/an7581/target.mk ':(exclude)scripts/testing/**'; then
+            echo yes > /tmp/seed-host-compatible
           fi
 
-          # Always use the selected source's feed configuration, not upstream release feed URLs/vermagic.
+          # Resolve each configured git feed once, then use an immutable commit
+          # throughout update, install, cache lookup, and build record collection.
           if [[ ! -f feeds.conf ]]; then cp feeds.conf.default feeds.conf; fi
-          cp feeds.conf /tmp/feeds.bak
+          python3 - <<'PYLOCK'
+          import json, os, re, subprocess
+          from pathlib import Path
+          p = Path("feeds.conf")
+          requested = json.loads(os.environ["FEEDS_LOCK"] or "{}")
+          if not isinstance(requested, dict):
+              raise SystemExit("feeds_lock must be a JSON object")
+          locked, lines = {}, []
+          for line in p.read_text().splitlines():
+              if not line.strip() or line.lstrip().startswith("#"):
+                  lines.append(line)
+                  continue
+              m = re.fullmatch(r"(src-git(?:-full)?)\s+([A-Za-z0-9_-]+)\s+(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:[;^]([^\s]+))?", line.strip())
+              if not m:
+                  raise SystemExit("Unsupported feed syntax; use an explicit git feed lock: " + line)
+              typ, name, url, selector = m.groups()
+              if name in locked:
+                  raise SystemExit("duplicate feed " + name)
+              sha = requested.get(name)
+              if name in requested and (not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha)):
+                  raise SystemExit("invalid locked feed commit " + name)
+              if selector and "^" in line:
+                  if not re.fullmatch(r"[a-f0-9]{40}", selector) or (sha and sha != selector):
+                      raise SystemExit("feed override disagrees with source lock: " + name)
+                  sha = selector
+              if not sha:
+                  ref = "refs/heads/" + selector if selector else "HEAD"
+                  out = subprocess.check_output(["git", "ls-remote", "--exit-code", url, ref], text=True).splitlines()
+                  if len(out) != 1:
+                      raise SystemExit("ambiguous feed ref: " + name)
+                  sha = out[0].split()[0]
+              if not re.fullmatch(r"[a-f0-9]{40}", sha):
+                  raise SystemExit("invalid resolved feed commit " + name)
+              locked[name] = sha
+              lines.append(f"{typ} {name} {url}^{sha}")
+          if requested and set(requested) != set(locked):
+              raise SystemExit("feeds_lock must include exactly all enabled feeds")
+          p.write_text("\n".join(lines)+"\n")
+          Path("/tmp/feeds-lock.json").write_text(json.dumps(locked, sort_keys=True, separators=(",", ":"))+"\n")
+          PYLOCK
           ./scripts/feeds update -a
           ./scripts/feeds install -a
-          mv /tmp/feeds.bak feeds.conf
+          python3 - <<'PYLOCK'
+          import json, subprocess
+          for name, sha in json.load(open("/tmp/feeds-lock.json")).items():
+              actual = subprocess.check_output(["git", "-C", "feeds/"+name, "rev-parse", "HEAD"], text=True).strip()
+              if actual != sha:
+                  raise SystemExit("feed checkout does not match lock: " + name)
+          PYLOCK
 
           cp /bld/user/ubi2/config.diff .config
           # Retain upstream fastbuild's profile (including all kmods for staging compatibility),
@@ -210,27 +224,206 @@ jobs:
           done
           DKR
           sha="$(docker exec -u 0 DK git -C /bld/openwrt rev-parse HEAD)"
-          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
-          printf 'Source commit: [%s](https://github.com/zalatnaicsongor/OpenW1700k/commit/%s)\n\n' \
-            "$sha" "$sha" >> "$GITHUB_STEP_SUMMARY"
-          printf 'Fresh source and build directory; custom/changed revisions rebuild target staging while retaining matching toolchain and compiler/download caches.\n\n' >> "$GITHUB_STEP_SUMMARY"
+          [[ "$sha" == "$SOURCE_SHA" ]]
+          docker cp DK:/tmp/feeds-lock.json "$RUNNER_TEMP/feeds-lock.json"
+          docker cp DK:/bld/openwrt/.config "$RUNNER_TEMP/resolved.config"
+          # Exact host/toolchain fingerprint excludes the source commit and whole
+          # workflow text. Use content tree IDs for the relevant recipe inputs.
+          host_sig="$(docker exec -u 0 DK bash -euo pipefail -c 'cd /bld/openwrt; git ls-tree HEAD tools toolchain include config Makefile rules.mk Config.in; git ls-tree -r HEAD scripts | grep -vE "[[:space:]]scripts/testing/"; git ls-tree HEAD target/linux/generic target/linux/airoha/Makefile target/linux/airoha/an7581/target.mk' | sha256sum | cut -d' ' -f1)"
+          config_sha="$(sha256sum "$RUNNER_TEMP/resolved.config" | cut -d' ' -f1)"
+          profile_sha="$(git ls-tree HEAD user scripts/build-record.py .github/workflows/w1700k-sysupgrade.yml | sha256sum | cut -d' ' -f1)"
+          feed_sha="$(sha256sum "$RUNNER_TEMP/feeds-lock.json" | cut -d' ' -f1)"
+          host_key="$(printf '%s\n' "$BASE_PINNED" "$host_sig" "$config_sha" "$feed_sha" | sha256sum | cut -d' ' -f1)"
+          result_key="$(printf '%s\n' "$SOURCE_BRANCH" "$SOURCE_SHA" "$SOURCE_TREE" "$TEST_PROFILE" "$BASE_PINNED" "$SEED_PINNED" "$profile_sha" "$config_sha" "$feed_sha" | sha256sum | cut -d' ' -f1)"
+          printf 'sha=%s\nconfig_sha=%s\nhost_key=%s\nresult_key=%s\n' "$sha" "$config_sha" "$host_key" "$result_key" >> "$GITHUB_OUTPUT"
+          printf 'Source commit: [%s](https://github.com/zalatnaicsongor/OpenW1700k/commit/%s)\n\nTree: `%s`\n\nProfile: `%s`\n\nLocked feeds: `%s`\n\n' "$sha" "$sha" "$SOURCE_TREE" "$TEST_PROFILE" "$(cat "$RUNNER_TEMP/feeds-lock.json")" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Reset transient prerequisite staging before cache restore
+        run: |
+          sudo find stcache -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          sudo chown -R "$(id -u):$(id -g)" stcache ghcache dlcache
+
+      - name: Restore completed exact-input verified result
+        id: result
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: |
+            artifact
+            build-record
+          key: 'w1700k-verified-itb-v2-${{ steps.source.outputs.result_key }}'
+
+      - name: Discard any partial exact-result restore
+        if: steps.result.outputs.cache-hit != 'true'
+        run: rm -rf -- artifact build-record
+
+      - name: Restore matching native host/toolchain staging (no target stamps)
+        if: steps.result.outputs.cache-hit != 'true'
+        id: host_cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: stcache
+          key: 'w1700k-native-host-arm64-v2-${{ steps.source.outputs.host_key }}'
+
+      - name: Restore reusable compiler cache
+        if: steps.result.outputs.cache-hit != 'true'
+        id: compiler
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: ghcache
+          key: 'w1700k-ccache-arm64-aarch64-v2-${{ github.run_id }}-${{ github.run_attempt }}'
+          restore-keys: 'w1700k-ccache-arm64-aarch64-v2-'
+
+      - name: Restore source downloads
+        if: steps.result.outputs.cache-hit != 'true'
+        id: downloads
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: dlcache
+          key: 'w1700k-dl-v2-${{ github.run_id }}-${{ github.run_attempt }}'
+          restore-keys: 'w1700k-dl-v2-'
+
+      - name: Seed missing caches from compatible upstream fastbuild
+        if: steps.result.outputs.cache-hit != 'true'
+        id: seed
+        env:
+          BASE_PINNED: ${{ steps.base.outputs.base }}
+          SEED_PINNED: ${{ steps.base.outputs.seed }}
+          HOST_CACHE_HIT: ${{ steps.host_cache.outputs.cache-hit }}
+        run: |
+          missing=()
+          # Partial cache restore is not a trusted exact host cache.
+          if [[ "$HOST_CACHE_HIT" != true ]]; then
+            sudo find stcache -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          fi
+          if [[ "$(docker exec DK cat /tmp/seed-host-compatible)" == yes && -z "$(ls -A stcache)" ]]; then
+            missing+=(stcache)
+          fi
+          for cache in ghcache dlcache; do
+            [[ -n "$(ls -A "$cache")" ]] || missing+=("$cache")
+          done
+          if (( ${#missing[@]} )); then
+            docker pull --platform linux/arm64 "$SEED_PINNED"
+            docker image inspect --format '{{.Architecture}}' "$SEED_PINNED" | grep -qx arm64
+            base_epoch="$(date -d "$(docker image inspect --format '{{.Created}}' "$BASE_PINNED")" +%s)"
+            seed_epoch="$(date -d "$(docker image inspect --format '{{.Created}}' "$SEED_PINNED")" +%s)"
+            delta=$(( seed_epoch - base_epoch ))
+            # A mismatch cannot poison host staging: skip the seed and build cold.
+            if (( delta < -7200 || delta > 7200 )); then
+              echo '::warning::Upstream base/cache generations differ; building without seed.'
+              echo 'used=false' >> "$GITHUB_OUTPUT"
+            else
+              docker create --name CA "$SEED_PINNED" >/dev/null
+              trap 'docker rm -f CA >/dev/null 2>&1 || true; docker image rm "$SEED_PINNED" >/dev/null 2>&1 || true' EXIT
+              docker export CA | tar --no-same-owner -x -C . "${missing[@]}"
+              echo 'used=true' >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo 'used=false' >> "$GITHUB_OUTPUT"
+          fi
+          # Never trust partial or upstream target staging/package install stamps.
+          sudo find stcache -mindepth 1 -maxdepth 1 ! -name host ! -name 'toolchain-*' -exec rm -rf -- {} +
+          du -sh ghcache stcache dlcache
+          df -h .
 
       - name: Fastbuild OpenWrt
+        if: steps.result.outputs.cache-hit != 'true'
         run: |
           docker exec -u 0 -i DK bash -euo pipefail <<'DKR'
           cd /bld/openwrt
           umask 022
           export TAR_OPTIONS="--no-same-permissions" FORCE_UNSAFE_CONFIGURE=1
-          export CCACHE_NOHASHDIR=true CCACHE_COMPILERCHECK=content CCACHE_NODIRECT=1
-          make -j8 download ARTIFACTS=
+          export CCACHE_NOHASHDIR=true CCACHE_COMPILERCHECK=content CCACHE_NODIRECT=1 CCACHE_SLOPPINESS= CCACHE_MAXSIZE=2G CCACHE_DIR=/ghcache
+          if [[ -x staging_dir/host/bin/ccache ]]; then staging_dir/host/bin/ccache -d /ghcache -z || true; fi
+          time make -j8 download ARTIFACTS=
           # Use the warmed toolchain, downloads and compiler cache. ARTIFACTS= excludes auxiliary boot artifacts.
-          if ! make -j"$(($(nproc)+1))" V=c ARTIFACTS=; then
+          if ! time make -j"$(($(nproc)+1))" V=c ARTIFACTS=; then
             make -j1 V=s ARTIFACTS=
           fi
           staging_dir/host/bin/ccache -d /ghcache -sz || true
           DKR
 
+      - name: Test the actual prepared VLAN bridge and mt76 source
+        if: steps.result.outputs.cache-hit != 'true'
+        env:
+          TEST_PROFILE: ${{ inputs.test_profile }}
+        run: |
+          docker exec -u 0 -i -e TEST_PROFILE DK bash -euo pipefail <<'DKR'
+          cd /bld/openwrt
+          shopt -s nullglob
+          kdirs=(build_dir/target-*/linux-airoha_an7581/linux-*/net/bridge/br_fdb.c)
+          mdirs=(build_dir/target-*/linux-airoha_an7581/mt76-*/mt7996/mac.c)
+          [[ ${#kdirs[@]} == 1 && ${#mdirs[@]} == 1 ]]
+          kernel=${kdirs[0]%/net/bridge/br_fdb.c}
+          mt=${mdirs[0]%/mt7996/mac.c}
+          tests=scripts/testing
+          export CC=cc PYTHONDONTWRITEBYTECODE=1
+
+          # Refuse a stock label for an experimental checkout with these gates.
+          if [[ "$TEST_PROFILE" == stock ]]; then
+            [[ ! -e "$tests/airoha-ap-bridge-policy.py" && ! -e "$tests/airoha-hw-diag.py" ]]
+            exit 0
+          fi
+          [[ "$TEST_PROFILE" == l2-vlan || "$TEST_PROFILE" == rebased || "$TEST_PROFILE" == diagnostics ]]
+          if [[ -e "$tests/airoha-hw-diag.py" ]]; then [[ "$TEST_PROFILE" == diagnostics ]]; fi
+          if [[ -e "$tests/airoha-native-gdm4-hint.py" ]]; then
+            [[ "$TEST_PROFILE" == rebased || "$TEST_PROFILE" == diagnostics ]]
+          fi
+          python3 "$tests/airoha-ap-bridge-policy.py" "$kernel"
+          python3 "$tests/airoha-vlan-probe-host.py" "$kernel"
+          if [[ "$TEST_PROFILE" != l2-vlan ]]; then
+            python3 "$tests/airoha-native-gdm4-hint.py" "$kernel"
+          fi
+          if [[ "$TEST_PROFILE" != l2-vlan ]]; then
+            python3 "$tests/airoha-native-sram.py" "$kernel"
+          fi
+          if [[ "$TEST_PROFILE" != l2-vlan ]]; then
+            python3 "$tests/airoha-sram-command-fence.py" "$kernel"
+          fi
+          if [[ "$TEST_PROFILE" != l2-vlan ]]; then
+            python3 "$tests/mt7996-native-mld-path.py" "$mt"
+          fi
+          if [[ "$TEST_PROFILE" != l2-vlan ]]; then
+            python3 "$tests/mt7996-npu-ring-base.py" "$mt"
+          fi
+          if [[ "$TEST_PROFILE" != l2-vlan ]]; then
+            python3 "$tests/airoha-native-parser-profile.py" "$kernel/drivers/net/ethernet/airoha/airoha_ppe_l2_classifier.h"
+          fi
+          if [[ "$TEST_PROFILE" != l2-vlan ]]; then
+            python3 "$tests/mt7996-npu-bypass-policy.py" "$mt"
+          fi
+          if [[ "$TEST_PROFILE" != l2-vlan ]]; then
+            python3 "$tests/mt7996-npu-tx-queues.py" "$mt"
+          fi
+          if [[ "$TEST_PROFILE" != l2-vlan ]]; then
+            python3 "$tests/mt7996-npu-action-payload.py" "$mt"
+          fi
+          if [[ "$TEST_PROFILE" != l2-vlan ]]; then
+            python3 "$tests/mt76-npu-tx-publish-order.py" "$mt"
+          fi
+          python3 "$tests/mt76-npu-desc-test.py" "$mt"
+          if [[ "$TEST_PROFILE" == diagnostics ]]; then
+            python3 "$tests/airoha-hw-diag.py" "$kernel/drivers/net/ethernet/airoha"
+          fi
+          if [[ "$TEST_PROFILE" == diagnostics ]]; then
+            python3 "$tests/airoha-npu-register-snapshot.py" "$kernel"
+          fi
+          if [[ "$TEST_PROFILE" == diagnostics ]]; then
+            python3 "$tests/mt7996-wfdma-hw.py" "$mt"
+          fi
+          python3 "$tests/test-airoha-vlan-probe.py"
+          python3 "$tests/test-airoha-vlan-capture.py"
+          python3 "$tests/mt76-npu-rx-sync-test.py" "$mt"
+          python3 "$tests/mt76-npu-inline-txwi.py" "$mt"
+          python3 "$tests/mt76-npu-rx-batch-test.py" "$mt"
+          python3 "$tests/mt7996-txfree-pressure-policy.py" "$mt"
+          DKR
+
       - name: Verify the single sysupgrade image
+        if: steps.result.outputs.cache-hit != 'true'
         id: image
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
@@ -256,6 +449,7 @@ jobs:
           printf '\nFirmware: `%s`\n\nSHA-256: `%s`\n' "$name" "${sum%% *}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record this build's inputs and installed packages
+        if: steps.result.outputs.cache-hit != 'true'
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
@@ -264,17 +458,86 @@ jobs:
           SEED_PINNED: ${{ steps.base.outputs.seed }}
           SEED_USED: ${{ steps.seed.outputs.used }}
           IMAGE_PATH: ${{ steps.image.outputs.internal }}
+          TEST_PROFILE: ${{ inputs.test_profile }}
         run: |
           docker exec -i -u 0 -e SOURCE_SHA -e SOURCE_BRANCH -e BUILDER_SHA -e BASE_PINNED -e SEED_PINNED -e SEED_USED \
             DK python3 - /bld/openwrt "$IMAGE_PATH" /tmp/w1700k-image.json /tmp/w1700k-build-record \
             < scripts/build-record.py
           docker cp DK:/tmp/w1700k-build-record build-record
           (cd artifact && sha256sum --check ../build-record/SHA256SUMS)
+          required=(luci luci-app-airoha-flowsense luci-app-airoha-npu luci-app-mlo luci-app-w1700k-fancontrol luci-app-wifi7 wpad-openssl kmod-mt7996e)
+          if [[ "$TEST_PROFILE" != stock ]]; then
+            required+=(airoha-ap-bridge airoha-en7581-mt7996-npu-firmware)
+          fi
+          for pkg in "${required[@]}"; do
+            grep -q "^$pkg - " build-record/packages.manifest || {
+              echo "::error::Device image does not contain $pkg"; exit 1;
+            }
+          done
+
+      - name: Seal and verify exact-input result and provenance
+        id: final
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          SOURCE_TREE: ${{ inputs.source_tree }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          TEST_PROFILE: ${{ inputs.test_profile }}
+          CONFIG_SHA: ${{ steps.source.outputs.config_sha }}
+          RESULT_KEY: ${{ steps.source.outputs.result_key }}
+          BASE_PINNED: ${{ steps.base.outputs.base }}
+          SEED_PINNED: ${{ steps.base.outputs.seed }}
+          CACHE_HIT: ${{ steps.result.outputs.cache-hit }}
+        run: |
+          python3 - <<'PYVERIFY'
+          import hashlib, json, os, re
+          from pathlib import Path
+          e = os.environ
+          name = "w1700k-ubi-"+e["SOURCE_SHA"][:12]+"-sysupgrade.itb"
+          image = Path("artifact") / name
+          rec = Path("build-record")
+          def require(cond, msg):
+              if not cond: raise SystemExit(msg)
+          def digest(p):
+              require(p.is_file() and not p.is_symlink() and p.stat().st_size > 0, "missing or invalid "+str(p))
+              return hashlib.file_digest(p.open("rb"), "sha256").hexdigest()
+          require(list(Path("artifact").iterdir()) == [image], "unexpected artifact files")
+          build = json.loads((rec/"build.json").read_text())
+          fw = json.loads((rec/"fwtool.json").read_text())
+          locked = json.loads((Path(e["RUNNER_TEMP"])/"feeds-lock.json").read_text())
+          require(build["source_commit"] == e["SOURCE_SHA"] and build["source_branch"] == e["SOURCE_BRANCH"], "source record mismatch")
+          require(build["feed_commits"] == locked and build["config_sha256"] == e["CONFIG_SHA"], "feed/config lock mismatch")
+          require(build["fastbuild"]["base"] == e["BASE_PINNED"] and build["fastbuild"]["seed"] == e["SEED_PINNED"], "base/seed mismatch")
+          require(build["device"] == "gemtek_w1700k-ubi" and build["target"] == "airoha/an7581", "wrong recorded target")
+          require("gemtek,w1700k-ubi" in fw.get("new_supported_devices", fw.get("supported_devices", [])) and fw["version"]["target"] == "airoha/an7581", "invalid target metadata")
+          require((rec/"SHA256SUMS").read_text() == digest(image)+"  "+name+"\n", "image checksum mismatch")
+          require(build["image_bytes"] == image.stat().st_size, "image length mismatch")
+          required = {"luci", "luci-app-airoha-flowsense", "luci-app-airoha-npu", "luci-app-mlo", "luci-app-w1700k-fancontrol", "luci-app-wifi7", "wpad-openssl", "kmod-mt7996e"}
+          if e["TEST_PROFILE"] != "stock": required |= {"airoha-ap-bridge", "airoha-en7581-mt7996-npu-firmware"}
+          packages = {line.split(" - ", 1)[0] for line in (rec/"packages.manifest").read_text().splitlines()}
+          require(required <= packages, "required runtime packages missing")
+          seal = {"key": e["RESULT_KEY"], "source_tree": e["SOURCE_TREE"], "test_profile": e["TEST_PROFILE"], "files": {p: digest(rec/p) for p in ("build.json","fwtool.json","packages.manifest","SHA256SUMS")}, "image_sha256": digest(image)}
+          if e.get("CACHE_HIT") == "true":
+              cached_seal = json.loads((rec/"verified-result.json").read_text())
+              original_run = cached_seal.pop("compiled_run", None)
+              require(cached_seal == seal and isinstance(original_run, dict)
+                      and all(re.fullmatch(r"[0-9]+", str(original_run.get(k, ""))) for k in ("id", "attempt")),
+                      "cached result seal mismatch")
+          else:
+              original_run = {"id": e["GITHUB_RUN_ID"], "attempt": e["GITHUB_RUN_ATTEMPT"]}
+              (rec/"verified-result.json").write_text(json.dumps({**seal, "compiled_run": original_run}, indent=2, sort_keys=True)+"\n")
+          # Keep cached compilation provenance immutable, and report this
+          # invocation separately even when no new compile was necessary.
+          invocation = {"builder_commit": e["GITHUB_SHA"], "run_id": e["GITHUB_RUN_ID"], "run_attempt": e["GITHUB_RUN_ATTEMPT"], "exact_result_cache_hit": e.get("CACHE_HIT") == "true", "compiled_by_builder_commit": build["builder_commit"], "compiled_run": original_run, "result_key": e["RESULT_KEY"]}
+          (rec/"invocation.json").write_text(json.dumps(invocation, indent=2, sort_keys=True)+"\n")
+          with open(e["GITHUB_OUTPUT"], "a") as out: print("path="+str(image), file=out)
+          with open(e["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(f"Verified image: `{name}`\n\nSHA256: `{seal['image_sha256']}`\n\nExact result cache hit: {invocation['exact_result_cache_hit']}", file=out)
+          PYVERIFY
 
       - name: Upload the raw sysupgrade ITB only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          path: ${{ steps.image.outputs.path }}
+          path: ${{ steps.final.outputs.path }}
           archive: false
           if-no-files-found: error
           retention-days: 30
@@ -288,32 +551,50 @@ jobs:
             build-record/build.json
             build-record/fwtool.json
             build-record/packages.manifest
+            build-record/verified-result.json
+            build-record/invocation.json
           if-no-files-found: error
           retention-days: 30
 
-      - name: Make successful caches readable by the runner
-        run: sudo chown -R "$(id -u):$(id -g)" ghcache stcache dlcache
+      - name: Save completed verified exact-input result
+        if: steps.result.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: |
+            artifact
+            build-record
+          key: 'w1700k-verified-itb-v2-${{ steps.source.outputs.result_key }}'
 
-      - name: Save staging cache to this repository
+      - name: Retain only native host/toolchain staging
+        if: steps.result.outputs.cache-hit != 'true'
+        run: |
+          sudo find stcache -mindepth 1 -maxdepth 1 ! -name host ! -name 'toolchain-*' -exec rm -rf -- {} +
+          sudo chown -R "$(id -u):$(id -g)" ghcache stcache dlcache
+
+      - name: Save matching native host/toolchain cache
+        if: steps.result.outputs.cache-hit != 'true' && steps.host_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:
           path: stcache
-          key: 'fastbuild-ubi2-arm64-${{ steps.base.outputs.key }}-${{ steps.base.outputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}'
+          key: 'w1700k-native-host-arm64-v2-${{ steps.source.outputs.host_key }}'
 
-      - name: Save compiler cache to this repository
+      - name: Save compiler cache
+        if: steps.result.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:
           path: ghcache
-          key: 'fastbuild-ubi2-ccache-${{ steps.base.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}'
+          key: 'w1700k-ccache-arm64-aarch64-v2-${{ github.run_id }}-${{ github.run_attempt }}'
 
-      - name: Save source downloads to this repository
+      - name: Save source downloads
+        if: steps.result.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:
           path: dlcache
-          key: 'fastbuild-ubi2-dl-${{ github.run_id }}-${{ github.run_attempt }}'
+          key: 'w1700k-dl-v2-${{ github.run_id }}-${{ github.run_attempt }}'
 
       - name: Remove build container
         if: always()
