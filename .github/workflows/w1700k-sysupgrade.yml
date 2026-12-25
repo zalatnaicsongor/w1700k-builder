@@ -3,7 +3,7 @@ name: Build W1700K UBI sysupgrade (fastbuild)
 'on':
   push:
     branches:
-      - 'build/ap-bridge-f31c9c7'
+      - 'build/rx-batch-6fa992c'
 
 permissions:
   contents: read
@@ -32,11 +32,11 @@ jobs:
       - name: Pull upstream ARM fastbuild base
         id: base
         env:
-          SOURCE_BRANCH: ubi2-experimental
+          SOURCE_BRANCH: ubi2-experimental-rx-batch
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
           source_sha="$(git ls-remote --heads https://github.com/zalatnaicsongor/OpenW1700k.git "refs/heads/$SOURCE_BRANCH" | cut -f1)"
-          [[ "$source_sha" == "f31c9c7ea02fb1f596d815463c64e3a46410fd8a" ]]
+          [[ "$source_sha" == "6fa992c2b13eb42c51175f6b2e676a1613465d37" ]]
           printf 'source_sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
           mkdir -p ghcache stcache dlcache openwrt_bin
           docker pull --platform linux/arm64 "$BUILDER_IMAGE"
@@ -123,7 +123,7 @@ jobs:
       - name: Fetch and prepare our OpenWrt source
         id: source
         env:
-          SOURCE_BRANCH: ubi2-experimental
+          SOURCE_BRANCH: ubi2-experimental-rx-batch
           SOURCE_SHA: ${{ steps.base.outputs.source_sha }}
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
@@ -254,7 +254,7 @@ jobs:
       - name: Record this build's inputs and installed packages
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
-          SOURCE_BRANCH: ubi2-experimental
+          SOURCE_BRANCH: ubi2-experimental-rx-batch
           BUILDER_SHA: ${{ github.sha }}
           BASE_PINNED: ${{ steps.base.outputs.base }}
           SEED_PINNED: ${{ steps.base.outputs.seed }}
