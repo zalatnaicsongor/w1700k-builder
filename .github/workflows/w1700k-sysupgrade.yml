@@ -3,13 +3,13 @@ name: Build W1700K UBI sysupgrade (fastbuild)
 'on':
   push:
     branches:
-      - 'build/l2-vlan-a5531985'
+      - 'build/l2-vlan-rebased-dd74e403'
 
 permissions:
   contents: read
 
 concurrency:
-  group: w1700k-fastbuild-l2-vlan
+  group: w1700k-fastbuild-l2-vlan-dd74e403
   cancel-in-progress: false
 
 env:
@@ -32,11 +32,12 @@ jobs:
       - name: Pull upstream ARM fastbuild base
         id: base
         env:
-          SOURCE_BRANCH: ubi2-experimental-l2-vlan
+          SOURCE_BRANCH: ubi2-experimental-rebased-20261225
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
-          source_sha="$(git ls-remote --heads https://github.com/zalatnaicsongor/OpenW1700k.git "refs/heads/$SOURCE_BRANCH" | cut -f1)"
-          [[ "$source_sha" == "a5531985c3268445733423598669cfab3953c236" ]]
+          # Deliberately immutable even if the experimental branch moves.
+          source_sha="dd74e4032311a518ea0e8c5a5b89498a480c777a"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           printf 'source_sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
           mkdir -p ghcache stcache dlcache openwrt_bin
           docker pull --platform linux/arm64 "$BUILDER_IMAGE"
@@ -123,7 +124,7 @@ jobs:
       - name: Fetch and prepare our OpenWrt source
         id: source
         env:
-          SOURCE_BRANCH: ubi2-experimental-l2-vlan
+          SOURCE_BRANCH: ubi2-experimental-rebased-20261225
           SOURCE_SHA: ${{ steps.base.outputs.source_sha }}
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
@@ -133,10 +134,11 @@ jobs:
           git config --global --add safe.directory /bld/openwrt
           base_sha="$(git rev-parse HEAD)"
           git remote set-url origin https://github.com/zalatnaicsongor/OpenW1700k.git
-          git fetch --force --no-tags origin "+refs/heads/$SOURCE_BRANCH:refs/remotes/origin/$SOURCE_BRANCH"
-          sha="$(git rev-parse "refs/remotes/origin/$SOURCE_BRANCH")"
-          if [[ "$sha" != "$SOURCE_SHA" ]]; then
-            echo '::error::Source branch moved during preparation; re-run to use its new head.'
+          # Fetch the reviewed object, not the mutable branch head.
+          git fetch --no-tags origin "$SOURCE_SHA"
+          sha="$(git rev-parse FETCH_HEAD)"
+          if [[ "$sha" != "$SOURCE_SHA" || "$(git rev-parse "$sha^{tree}")" != "dea2091009442ed1d5137b8c53b6090e9823f9ed" ]]; then
+            echo '::error::Fetched source commit/tree does not match the reviewed pin.'
             exit 1
           fi
           git checkout --detach --force "$sha"
@@ -240,6 +242,17 @@ jobs:
           export CC=cc PYTHONDONTWRITEBYTECODE=1
           python3 "$tests/airoha-ap-bridge-policy.py" "$kernel"
           python3 "$tests/airoha-vlan-probe-host.py" "$kernel"
+          python3 "$tests/airoha-native-gdm4-hint.py" "$kernel"
+          python3 "$tests/airoha-native-sram.py" "$kernel"
+          python3 "$tests/airoha-sram-command-fence.py" "$kernel"
+          python3 "$tests/mt7996-native-mld-path.py" "$mt"
+          python3 "$tests/mt7996-npu-ring-base.py" "$mt"
+          python3 "$tests/airoha-native-parser-profile.py" "$kernel/drivers/net/ethernet/airoha/airoha_ppe_l2_classifier.h"
+          python3 "$tests/mt7996-npu-bypass-policy.py" "$mt"
+          python3 "$tests/mt7996-npu-tx-queues.py" "$mt"
+          python3 "$tests/mt7996-npu-action-payload.py" "$mt"
+          python3 "$tests/mt76-npu-tx-publish-order.py" "$mt"
+          python3 "$tests/mt76-npu-desc-test.py" "$mt"
           python3 "$tests/test-airoha-vlan-probe.py"
           python3 "$tests/test-airoha-vlan-capture.py"
           python3 "$tests/mt76-npu-rx-sync-test.py" "$mt"
@@ -276,7 +289,7 @@ jobs:
       - name: Record this build's inputs and installed packages
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
-          SOURCE_BRANCH: ubi2-experimental-l2-vlan
+          SOURCE_BRANCH: ubi2-experimental-rebased-20261225
           BUILDER_SHA: ${{ github.sha }}
           BASE_PINNED: ${{ steps.base.outputs.base }}
           SEED_PINNED: ${{ steps.base.outputs.seed }}
