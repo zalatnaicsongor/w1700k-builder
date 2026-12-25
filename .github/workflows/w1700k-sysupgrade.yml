@@ -50,7 +50,7 @@ jobs:
           [[ "$seed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           seed_pinned="${SEED_IMAGE%:*}@$seed_digest"
           key="$({ echo "$digest"; echo "$seed_digest"; sha256sum user/ubi2/config.diff .github/workflows/w1700k-sysupgrade.yml; } | sha256sum | cut -d' ' -f1)"
-          printf 'key=%s\nseed=%s\n' "$key" "$seed_pinned" >> "$GITHUB_OUTPUT"
+          printf 'key=%s\nbase=%s\nseed=%s\n' "$key" "$digest" "$seed_pinned" >> "$GITHUB_OUTPUT"
           printf 'Fastbuild base: `%s`\n\nFastbuild seed: `%s`\n\n' "$digest" "$seed_pinned" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Restore compatible staging cache
@@ -80,6 +80,7 @@ jobs:
           restore-keys: 'fastbuild-ubi2-dl-'
 
       - name: Seed missing caches from upstream fastbuild
+        id: seed
         env:
           SEED_PINNED: ${{ steps.base.outputs.seed }}
         run: |
@@ -88,6 +89,7 @@ jobs:
             [[ -n "$(ls -A "$cache")" ]] || missing+=("$cache")
           done
           if (( ${#missing[@]} )); then
+            echo 'used=true' >> "$GITHUB_OUTPUT"
             docker pull --platform linux/arm64 "$SEED_PINNED"
             docker image inspect --format '{{.Architecture}}' "$SEED_PINNED" | grep -qx arm64
             base_date="$(docker image inspect --format '{{.Created}}' "$BUILDER_IMAGE")"
@@ -106,6 +108,7 @@ jobs:
             trap 'docker rm -f CA >/dev/null 2>&1 || true; docker image rm "$SEED_PINNED" >/dev/null 2>&1 || true' EXIT
             docker export CA | tar --no-same-owner -x -C . "${missing[@]}"
           else
+            echo 'used=false' >> "$GITHUB_OUTPUT"
             echo 'Restored all three fastbuild caches from this repository.' >> "$GITHUB_STEP_SUMMARY"
           fi
           for cache in ghcache stcache dlcache; do
@@ -211,7 +214,6 @@ jobs:
           printf 'Source commit: [%s](https://github.com/zalatnaicsongor/OpenW1700k/commit/%s)\n\n' \
             "$sha" "$sha" >> "$GITHUB_STEP_SUMMARY"
           printf 'Fresh source and build directory; custom/changed revisions rebuild target staging while retaining matching toolchain and compiler/download caches.\n\n' >> "$GITHUB_STEP_SUMMARY"
-          docker exec -u 0 DK bash -c 'cd /bld/openwrt; for feed in feeds/*; do if [[ -e "$feed/.git" ]]; then printf "%s: %s\n" "${feed##*/}" "$(git -C "$feed" rev-parse HEAD)"; fi; done; printf "\nmt76 source pin:\n"; grep -E "^PKG_SOURCE_(URL|DATE|VERSION)[[:space:]]*[:?+]?=" package/kernel/mt76/Makefile || true' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fastbuild OpenWrt
         run: |
@@ -249,9 +251,25 @@ jobs:
           name="w1700k-ubi-${SOURCE_SHA:0:12}-sysupgrade.itb"
           mkdir -p artifact
           install -m 0644 "$image" "artifact/$name"
-          printf 'path=artifact/%s\n' "$name" >> "$GITHUB_OUTPUT"
+          printf 'path=artifact/%s\ninternal=%s\n' "$name" "$internal" >> "$GITHUB_OUTPUT"
           sum="$(sha256sum "artifact/$name")"
           printf '\nFirmware: `%s`\n\nSHA-256: `%s`\n' "$name" "${sum%% *}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record this build's inputs and installed packages
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          BUILDER_SHA: ${{ github.sha }}
+          BASE_PINNED: ${{ steps.base.outputs.base }}
+          SEED_PINNED: ${{ steps.base.outputs.seed }}
+          SEED_USED: ${{ steps.seed.outputs.used }}
+          IMAGE_PATH: ${{ steps.image.outputs.internal }}
+        run: |
+          docker exec -i -u 0 -e SOURCE_SHA -e SOURCE_BRANCH -e BUILDER_SHA -e BASE_PINNED -e SEED_PINNED -e SEED_USED \
+            DK python3 - /bld/openwrt "$IMAGE_PATH" /tmp/w1700k-image.json /tmp/w1700k-build-record \
+            < scripts/build-record.py
+          docker cp DK:/tmp/w1700k-build-record build-record
+          (cd artifact && sha256sum --check ../build-record/SHA256SUMS)
 
       - name: Upload the raw sysupgrade ITB only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -259,7 +277,19 @@ jobs:
           path: ${{ steps.image.outputs.path }}
           archive: false
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
+
+      - name: Upload the matching build record (no binaries or package feeds)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: w1700k-build-record-${{ steps.source.outputs.sha }}
+          path: |
+            build-record/SHA256SUMS
+            build-record/build.json
+            build-record/fwtool.json
+            build-record/packages.manifest
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Make successful caches readable by the runner
         run: sudo chown -R "$(id -u):$(id -g)" ghcache stcache dlcache
