@@ -25,6 +25,7 @@ name: Build W1700K UBI sysupgrade (fastbuild)
           - l2-vlan
           - rebased
           - diagnostics
+          - downstream-optin
       feeds_lock:
         description: Optional JSON object of feed names to exact commit SHAs (empty resolves once)
         required: false
@@ -44,7 +45,7 @@ env:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: (github.ref == 'refs/heads/main' && inputs.test_profile != 'downstream-optin') || (github.repository == 'zalatnaicsongor/w1700k-builder' && github.ref == 'refs/heads/dot/clean-downstream-optin-30bded49' && inputs.test_profile == 'downstream-optin')
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
     defaults:
@@ -62,18 +63,31 @@ jobs:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_TREE: ${{ inputs.source_tree }}
+          TEST_PROFILE: ${{ inputs.test_profile }}
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
           # Deliberately immutable even if the experimental branch moves.
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$TEST_PROFILE" == downstream-optin ]]; then
+            # Reuse the exact actual successful public ARM64 run #12 OCI generation.
+            BUILDER_IMAGE=ghcr.io/w1700k/fastbuild_base@sha256:ceaf332cfa0161fe809049fd69c9f521d14079c150161e1f4667db39dab921a0
+            SEED_IMAGE=ghcr.io/w1700k/fastbuild_base@sha256:0d9d6be0c49d719cde6423baab4332c5e1ec1eba61565fd4a7561da563656de1
+          fi
           printf 'source_sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
           mkdir -p ghcache stcache dlcache openwrt_bin
           docker pull --platform linux/arm64 "$BUILDER_IMAGE"
           digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$BUILDER_IMAGE")"
           docker image inspect --format '{{.Architecture}}' "$BUILDER_IMAGE" | grep -qx arm64
-          seed_digest="$(docker buildx imagetools inspect "$SEED_IMAGE" | awk '$1=="Digest:" && !seen {print $2; seen=1}')"
-          [[ "$seed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          seed_pinned="${SEED_IMAGE%:*}@$seed_digest"
+          if [[ "$TEST_PROFILE" == downstream-optin ]]; then
+            [[ "$digest" == "$BUILDER_IMAGE" ]]
+            seed_pinned="$SEED_IMAGE"
+            docker buildx imagetools inspect --raw "$seed_pinned" | jq -e \
+              '[.manifests[] | select(.platform.os=="linux" and .platform.architecture=="arm64") | .digest] == ["sha256:303e368aeba39ef7b3d4696bfcd355a0a18a6786d578b37744c283e1fd8e4b6c"]'
+          else
+            seed_digest="$(docker buildx imagetools inspect "$SEED_IMAGE" | awk '$1=="Digest:" && !seen {print $2; seen=1}')"
+            [[ "$seed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            seed_pinned="${SEED_IMAGE%:*}@$seed_digest"
+          fi
           [[ "$digest" =~ ^ghcr\.io/w1700k/fastbuild_base@sha256:[0-9a-f]{64}$ ]]
           printf 'base=%s\nseed=%s\n' "$digest" "$seed_pinned" >> "$GITHUB_OUTPUT"
           printf 'Fastbuild base: `%s`\n\nFastbuild seed: `%s`\n\n' "$digest" "$seed_pinned" >> "$GITHUB_STEP_SUMMARY"
@@ -130,6 +144,12 @@ jobs:
             l2-vlan) [[ -f scripts/testing/airoha-ap-bridge-policy.py && ! -e scripts/testing/airoha-native-gdm4-hint.py && ! -e scripts/testing/airoha-hw-diag.py ]] ;;
             rebased) [[ -f scripts/testing/airoha-native-gdm4-hint.py && ! -e scripts/testing/airoha-hw-diag.py ]] ;;
             diagnostics) [[ -f scripts/testing/airoha-hw-diag.py && -f scripts/testing/airoha-npu-register-snapshot.py && -f scripts/testing/mt7996-wfdma-hw.py ]] ;;
+            downstream-optin)
+              [[ "$SOURCE_BRANCH" == 'dot/w1700k-native-l2-final-20261228' && "$SOURCE_SHA" == '30bded493722006aee43d35ae3145031b4b705ce' && "$SOURCE_TREE" == 'ac5c68267cddb7abbf9347a11e4cea32f4533b15' ]]
+              [[ -f target/linux/airoha/w1700k-l2.md && -d target/linux/airoha/patches-w1700k-6.18 && -d package/kernel/mt76/patches-w1700k && -d package/network/config/firewall4/patches-w1700k ]]
+              [[ ! -e scripts/testing/airoha-ap-bridge-policy.py && ! -e scripts/testing/airoha-hw-diag.py ]]
+              grep -Fxq 'config KERNEL_NET_AIROHA_W1700K_L2' package/kernel/linux/modules/netdevices.mk
+              ;;
             *) echo '::error::Unknown validation profile'; exit 1 ;;
           esac
 
@@ -148,6 +168,8 @@ jobs:
           from pathlib import Path
           p = Path("feeds.conf")
           requested = json.loads(os.environ["FEEDS_LOCK"] or "{}")
+          if os.environ["TEST_PROFILE"] == "downstream-optin" and requested != {"luci":"39d730bd1e6a32f8503e93ae5248e7ffdb13b86c","packages":"f88dd19cdfe33f50e8df9d5612796377b9568d1a","routing":"e6ce3af430da766998bcc8c4f6126e2892f60743"}:
+              raise SystemExit("Exact reviewed public run #12 feed lock required for this source")
           if not isinstance(requested, dict):
               raise SystemExit("feeds_lock must be a JSON object")
           locked, lines = {}, []
@@ -203,6 +225,16 @@ jobs:
           # CONFIG_PACKAGE_owut is not set
           CONFIG_CCACHE_DIR="/ghcache"
           CONFIG
+          if [[ "$TEST_PROFILE" == downstream-optin ]]; then
+            # The actual selected Kconfig option depends on both packages built into the image.
+            sed -i -E '/^(# )?CONFIG_(KERNEL_NET_AIROHA_W1700K_L2|PACKAGE_kmod-airoha-eth|PACKAGE_kmod-mt7996-firmware|PACKAGE_airoha-en7581-mt7996-npu-firmware)(=| is not set)/d' .config
+            cat >> .config <<'OPTIN'
+          CONFIG_PACKAGE_kmod-airoha-eth=y
+          CONFIG_PACKAGE_kmod-mt7996-firmware=y
+          CONFIG_PACKAGE_airoha-en7581-mt7996-npu-firmware=y
+          CONFIG_KERNEL_NET_AIROHA_W1700K_L2=y
+          OPTIN
+          fi
           install -D /bld/user/default/files/998-single-wiphy.patch feeds/luci/modules/luci-mod-status/patches/998-single-wiphy.patch
           install -D /bld/user/default/files/010-monitor-check-pcap-return-values.patch feeds/packages/net/usteer/patches/010-monitor-check-pcap-return-values.patch
           # Preserve the upstream dashboard fix, not its release-fetch CGI or ASU webpage.
@@ -215,6 +247,12 @@ jobs:
           grep -qx 'CONFIG_TARGET_airoha_an7581_DEVICE_gemtek_w1700k-ubi=y' .config
           grep -qx 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' .config
           grep -qx 'CONFIG_CCACHE=y' .config
+          if [[ "$TEST_PROFILE" == downstream-optin ]]; then
+            grep -Fxq 'CONFIG_KERNEL_NET_AIROHA_W1700K_L2=y' .config
+            for pkg in kmod-airoha-eth kmod-mt7996-firmware airoha-en7581-mt7996-npu-firmware; do
+              grep -Fxq "CONFIG_PACKAGE_$pkg=y" .config
+            done
+          fi
           for pkg in luci luci-app-airoha-flowsense luci-app-airoha-npu luci-app-mlo \
             luci-app-w1700k-fancontrol luci-app-wifi7 wpad-openssl; do
             grep -qx "CONFIG_PACKAGE_$pkg=y" .config || {
@@ -244,6 +282,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" stcache ghcache dlcache
 
       - name: Restore completed exact-input verified result
+        if: inputs.test_profile != 'downstream-optin'
         id: result
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
@@ -331,8 +370,10 @@ jobs:
 
       - name: Fastbuild OpenWrt
         if: steps.result.outputs.cache-hit != 'true'
+        env:
+          TEST_PROFILE: ${{ inputs.test_profile }}
         run: |
-          docker exec -u 0 -i DK bash -euo pipefail <<'DKR'
+          docker exec -u 0 -i -e TEST_PROFILE DK bash -euo pipefail <<'DKR'
           cd /bld/openwrt
           umask 022
           export TAR_OPTIONS="--no-same-permissions" FORCE_UNSAFE_CONFIGURE=1
@@ -342,7 +383,9 @@ jobs:
           if [[ -x staging_dir/host/bin/ccache ]]; then staging_dir/host/bin/ccache -d /ghcache -z || true; fi
           time make -j8 download ARTIFACTS=
           # Use the warmed toolchain, downloads and compiler cache. ARTIFACTS= excludes auxiliary boot artifacts.
-          if ! time make -j"$(($(nproc)+1))" V=c ARTIFACTS=; then
+          if [[ "$TEST_PROFILE" == downstream-optin ]]; then
+            time make -j"$(($(nproc)+1))" V=c ARTIFACTS=
+          elif ! time make -j"$(($(nproc)+1))" V=c ARTIFACTS=; then
             make -j1 V=s ARTIFACTS=
           fi
           staging_dir/host/bin/ccache -d /ghcache -sz || true
@@ -364,6 +407,18 @@ jobs:
           tests=scripts/testing
           export CC=cc PYTHONDONTWRITEBYTECODE=1
 
+          # Clean downstream source intentionally has no historical lab testing scripts.
+          if [[ "$TEST_PROFILE" == downstream-optin ]]; then
+            grep -Fxq 'CONFIG_NET_AIROHA_W1700K_L2=y' "$kernel/.config"
+            for f in airoha_l2_hw.h airoha_l2_owner.h airoha_l2_parser.h airoha_l2_path.h airoha_l2_queue.h airoha_l2_sg.h airoha_l2_sram.h airoha-eth.ko airoha_npu.ko; do
+              [[ -s "$kernel/drivers/net/ethernet/airoha/$f" ]]
+            done
+            [[ -s "$mt/mt7996/mt7996e.ko" && -s "$mt/mt76.ko" ]]
+            grep -Fxq 'bool npu_bypass_5g_with_6g;' "$mt/mt7996/mmio.c"
+            grep -Fxq 'module_param(npu_bypass_5g_with_6g, bool, 0444);' "$mt/mt7996/mmio.c"
+            echo 'DOWNSTREAM_OPTIN_ACTUAL_PREPARED_CONFIG_AND_MODULES_PASS'
+            exit 0
+          fi
           # Refuse a stock label for an experimental checkout with these gates.
           if [[ "$TEST_PROFILE" == stock ]]; then
             [[ ! -e "$tests/airoha-ap-bridge-policy.py" && ! -e "$tests/airoha-hw-diag.py" ]]
@@ -462,13 +517,15 @@ jobs:
           IMAGE_PATH: ${{ steps.image.outputs.internal }}
           TEST_PROFILE: ${{ inputs.test_profile }}
         run: |
-          docker exec -i -u 0 -e SOURCE_SHA -e SOURCE_BRANCH -e BUILDER_SHA -e BASE_PINNED -e SEED_PINNED -e SEED_USED \
+          docker exec -i -u 0 -e SOURCE_SHA -e SOURCE_BRANCH -e BUILDER_SHA -e BASE_PINNED -e SEED_PINNED -e SEED_USED -e TEST_PROFILE \
             DK python3 - /bld/openwrt "$IMAGE_PATH" /tmp/w1700k-image.json /tmp/w1700k-build-record \
             < scripts/build-record.py
           docker cp DK:/tmp/w1700k-build-record build-record
           (cd artifact && sha256sum --check ../build-record/SHA256SUMS)
           required=(luci luci-app-airoha-flowsense luci-app-airoha-npu luci-app-mlo luci-app-w1700k-fancontrol luci-app-wifi7 wpad-openssl kmod-mt7996e)
-          if [[ "$TEST_PROFILE" != stock ]]; then
+          if [[ "$TEST_PROFILE" == downstream-optin ]]; then
+            required+=(kmod-airoha-eth kmod-airoha-npu kmod-mt7996-firmware airoha-en7581-mt7996-npu-firmware)
+          elif [[ "$TEST_PROFILE" != stock ]]; then
             required+=(airoha-ap-bridge airoha-en7581-mt7996-npu-firmware)
           fi
           for pkg in "${required[@]}"; do
@@ -514,7 +571,11 @@ jobs:
           require((rec/"SHA256SUMS").read_text() == digest(image)+"  "+name+"\n", "image checksum mismatch")
           require(build["image_bytes"] == image.stat().st_size, "image length mismatch")
           required = {"luci", "luci-app-airoha-flowsense", "luci-app-airoha-npu", "luci-app-mlo", "luci-app-w1700k-fancontrol", "luci-app-wifi7", "wpad-openssl", "kmod-mt7996e"}
-          if e["TEST_PROFILE"] != "stock": required |= {"airoha-ap-bridge", "airoha-en7581-mt7996-npu-firmware"}
+          if e["TEST_PROFILE"] == "downstream-optin":
+              required |= {"kmod-airoha-eth", "kmod-airoha-npu", "kmod-mt7996-firmware", "airoha-en7581-mt7996-npu-firmware"}
+              opt = build["downstream_optin"]
+              require(opt["source_tree"] == e["SOURCE_TREE"] and opt["resolved_build_option"] == opt["compiled_kernel_option"] == "y" and opt["fit_sha256"] == digest(image) and opt["kernel_abi"] == build["kernel_package_version"] and len(opt["expected_rom_file_sha256"]) == 13, "actual downstream opt-in/image receipt mismatch")
+          elif e["TEST_PROFILE"] != "stock": required |= {"airoha-ap-bridge", "airoha-en7581-mt7996-npu-firmware"}
           packages = {line.split(" - ", 1)[0] for line in (rec/"packages.manifest").read_text().splitlines()}
           require(required <= packages, "required runtime packages missing")
           seal = {"key": e["RESULT_KEY"], "source_tree": e["SOURCE_TREE"], "test_profile": e["TEST_PROFILE"], "files": {p: digest(rec/p) for p in ("build.json","fwtool.json","packages.manifest","SHA256SUMS")}, "image_sha256": digest(image)}
@@ -559,7 +620,7 @@ jobs:
           retention-days: 30
 
       - name: Save completed verified exact-input result
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'downstream-optin' && steps.result.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:
@@ -575,7 +636,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" ghcache stcache dlcache
 
       - name: Save matching native host/toolchain cache
-        if: steps.result.outputs.cache-hit != 'true' && steps.host_cache.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'downstream-optin' && steps.result.outputs.cache-hit != 'true' && steps.host_cache.outputs.cache-hit != 'true'
         # Upstream now compresses host staging at level 9. The compiler-cache
         # entries and downloads are already compressed, so do not spend extra
         # CPU recompressing those archives at the same higher level.
@@ -588,7 +649,7 @@ jobs:
           key: 'w1700k-native-host-arm64-v2-${{ steps.source.outputs.host_key }}'
 
       - name: Save compiler cache
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'downstream-optin' && steps.result.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:
@@ -596,7 +657,7 @@ jobs:
           key: 'w1700k-ccache-arm64-aarch64-v2-${{ github.run_id }}-${{ github.run_attempt }}'
 
       - name: Save source downloads
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'downstream-optin' && steps.result.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:

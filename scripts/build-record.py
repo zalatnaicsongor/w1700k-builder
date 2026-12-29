@@ -5,6 +5,10 @@ import json
 import os
 import re
 import subprocess
+import struct
+import zlib
+import shutil
+import tempfile
 import sys
 from pathlib import Path
 
@@ -69,6 +73,92 @@ def manifest(tree, image, config):
     return paths[0], packages
 
 
+def fit_contents(fit):
+    # Same standard FDT structure as kernel_link.fit_blob_kernel and ordinary
+    # release verifier. Check every referenced payload and FIT checksum.
+    data=fit.read_bytes();require(40<=len(data)<=32*1024**2,'FIT artifact over budget')
+    magic,total,off,strings,_,ver,_,_,ssize,sz=struct.unpack_from('>10I',data)
+    require(magic==0xd00dfeed and ver==17 and total<=len(data) and off+sz<=total and strings+ssize<=total,'FIT header bounds')
+    i,nodes,stack=off,{},[]
+    while i<off+sz:
+        tag=struct.unpack_from('>I',data,i)[0];i+=4
+        if tag==1:
+            end=data.index(b'\0',i,off+sz);stack.append(data[i:end].decode());i=(end+4)&~3
+            key='/'.join(stack);require(key not in nodes,'duplicate FIT node');nodes[key]={}
+        elif tag==2:require(stack,'invalid FIT close');stack.pop()
+        elif tag==3:
+            require(i+8<=off+sz and stack,'FIT property bounds');length,n=struct.unpack_from('>II',data,i);i+=8
+            require(n<ssize and i+length<=off+sz,'FIT property length bounds')
+            name=data[strings+n:data.index(b'\0',strings+n,strings+ssize)].decode()
+            props=nodes['/'.join(stack)];require(name not in props,'duplicate FIT property');props[name]=data[i:i+length];i=(i+length+3)&~3
+        elif tag==4:continue
+        elif tag==9:break
+        else: raise RuntimeError('invalid FIT token')
+    payload,records,ranges={},{},[]
+    for name in ('kernel-1','fdt-1','rootfs-1'):
+        ns='/images/'+name;props=nodes[ns]
+        pos=int.from_bytes(props['data-position'],'big');length=int.from_bytes(props['data-size'],'big')
+        require(pos>=total and 0<length<=len(data)-pos and not any(max(pos,x)<min(pos+length,y) for x,y in ranges),'FIT external payload bounds/overlap')
+        ranges.append((pos,pos+length));p=data[pos:pos+length];h=set()
+        for path,fields in nodes.items():
+            if path.startswith(ns+'/hash-'):
+                alg=fields['algo'].rstrip(b'\0').decode()
+                require(alg in ('crc32','sha1','sha256','sha384','sha512'),'unknown FIT hash algorithm')
+                calc=(zlib.crc32(p)&0xffffffff).to_bytes(4,'big') if alg=='crc32' else hashlib.new(alg,p).digest()
+                require(calc==fields['value'],'actual FIT payload checksum differs');h.add(alg)
+        require({'crc32','sha1'}<=h,'missing expected FIT checksum')
+        payload[name]=p;records[name]={'sha256':hashlib.sha256(p).hexdigest(),'bytes':length,'fit_hashes':sorted(h)}
+    cfg=nodes['/configurations/config-1']
+    require(nodes['/configurations']['default'].rstrip(b'\0')==b'config-1' and cfg['kernel'].rstrip(b'\0')==b'kernel-1' and cfg['fdt'].rstrip(b'\0')==b'fdt-1' and cfg['loadables'].rstrip(b'\0')==b'rootfs-1','invalid actual board FIT configuration')
+    return payload,records
+
+def downstream_optin_record(tree, image, record, packages, fw):
+    # Actual compiled config and exact embedded data only: no private config or phase logs.
+    require(record["source_commit"] == "30bded493722006aee43d35ae3145031b4b705ce" and rev(tree, "HEAD^{tree}") == "ac5c68267cddb7abbf9347a11e4cea32f4533b15", "unexpected downstream candidate source")
+    require("CONFIG_KERNEL_NET_AIROHA_W1700K_L2=y" in (tree / ".config").read_text().splitlines(), "actual resolved opt-in absent")
+    configs = list(tree.glob("build_dir/target-*/linux-airoha_an7581/linux-*/.config"))
+    require(len(configs) == 1 and "CONFIG_NET_AIROHA_W1700K_L2=y" in configs[0].read_text().splitlines(), "actual compiled kernel opt-in absent")
+    version = configs[0].parent.name.removeprefix("linux-")
+    abi = packages.get("kernel", "")
+    match = re.fullmatch(re.escape(version) + r"~([a-f0-9]{32,64})-r[0-9]+", abi)
+    require(match and record["kernel_vermagic"] == match[1], "actual compiled kernel ABI mismatch")
+    require(record["mt76"]["source_version"] == "02da847aac25c72b4b3ea863f09721de432c1d4a", "unexpected selected mt76 source")
+    mods = ["airoha-eth.ko", "airoha_npu.ko", "cfg80211.ko", "compat.ko", "mac80211.ko", "mt76-connac-lib.ko", "mt76.ko", "mt7996e.ko", "nf_flow_table.ko"]
+    firmware = {
+        "/lib/firmware/airoha/en7581_MT7996_npu_data.bin": "6fd9506e399ebb309801ac2ecc74d3e10fa66731afc828c76fde8a67b2153f49",
+        "/lib/firmware/airoha/en7581_MT7996_npu_rv32.bin": "7068a987bb95e89129a69de10d598f234a4400023eb23aacc8eb377e5f0fe0ea",
+    }
+    wanted = [f"/lib/modules/{version}/{name}" for name in mods] + list(firmware) + ["/sbin/netifd", "/lib/netifd/proto-ucode.uc"]
+    payload, payloads = fit_contents(image)
+    # Same actual selected-path unsquashfs method as the existing public paired verifier.
+    unsquashfs = shutil.which("unsquashfs") or str(tree / "staging_dir/host/bin/unsquashfs4")
+    with tempfile.TemporaryDirectory(prefix="downstream-optin-rom-") as directory:
+        tmp = Path(directory); squash = tmp / "rootfs.squashfs"; squash.write_bytes(payload["rootfs-1"])
+        requests = tmp / "members.txt"; requests.write_text("\n".join(x.lstrip("/") for x in wanted + ["/etc/openwrt_release", "/lib/apk/db/installed"]) + "\n")
+        root = tmp / "rom"
+        subprocess.run([unsquashfs, "-p", "2", "-q", "-no-progress", "-no-xattrs", "-match", "-strict-errors", "-d", str(root), "-extract-file", str(requests), str(squash)], check=True, stdout=subprocess.DEVNULL, timeout=120)
+        actual = {}
+        for name in wanted:
+            p = root / name.lstrip("/")
+            require(p.is_file() and not p.is_symlink() and p.resolve() == p and p.stat().st_size > 0, "missing actual ROM member " + name)
+            actual[name] = sha256(p)
+        require(len(actual) == 13 and all(actual[k] == v for k, v in firmware.items()), "original NPU firmware bytes differ")
+        release = (root / "etc/openwrt_release").read_text()
+        revmatch = re.search(r"(?m)^DISTRIB_REVISION='([A-Za-z0-9_.+~-]{1,80})'$", release)
+        require(revmatch and revmatch[1] == fw["version"]["revision"], "actual ROM revision disagrees with fwtool")
+        installed = (root / "lib/apk/db/installed").read_bytes()
+        for name in ("kernel", "netifd"):
+            rows = [x for x in installed.split(b"\n\n") if b"P:" + name.encode() in x.splitlines()]
+            require(len(rows) == 1 and b"V:" + packages[name].encode() in rows[0].splitlines(), "actual installed DB package ABI differs: " + name)
+    return {
+        "source_tree": rev(tree, "HEAD^{tree}"), "resolved_build_option": "y", "compiled_kernel_option": "y",
+        "kernel_config_sha256": sha256(configs[0]), "kernel_abi": abi, "netifd_version": packages["netifd"],
+        "actual_rom_revision": revmatch[1], "fit_sha256": sha256(image), "fit_payloads": payloads,
+        "expected_rom_file_sha256": actual, "actual_candidate_runtime_readback": False,
+        "bridger_installed": "bridger" in packages,
+        "not_a_physical_test": True,
+    }
+
 def collect(tree, image, fwjson, out):
     e = os.environ
     source = rev(tree, "HEAD")
@@ -128,6 +218,8 @@ def collect(tree, image, fwjson, out):
         "kernel_vermagic": vermagic if re.fullmatch(r"[0-9a-f]{32,64}", vermagic) else None,
         "package_count": len(packages), "manifest_source": path.name, "image_bytes": image.stat().st_size
     }
+    if e.get("TEST_PROFILE") == "downstream-optin":
+        record["downstream_optin"] = downstream_optin_record(tree, image, record, packages, fw)
     name = "w1700k-ubi-" + source[:12] + "-sysupgrade.itb"
     out.mkdir(exist_ok=False)
     (out / "SHA256SUMS").write_text(sha256(image) + "  " + name + "\n")
