@@ -25,6 +25,7 @@ name: Build W1700K UBI sysupgrade (fastbuild)
           - l2-vlan
           - rebased
           - diagnostics
+          - pcs-owner-pair
       feeds_lock:
         description: Optional JSON object of feed names to exact commit SHAs (empty resolves once)
         required: false
@@ -44,9 +45,13 @@ env:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      (github.ref == 'refs/heads/main' && inputs.test_profile != 'pcs-owner-pair') ||
+      (github.repository == 'zalatnaicsongor/w1700k-builder' &&
+       github.ref == 'refs/heads/dot/pcs-owner-pair-proof-20261229' &&
+       inputs.test_profile == 'pcs-owner-pair')
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 180
+    timeout-minutes: ${{ inputs.test_profile == 'pcs-owner-pair' && 300 || 180 }}
     defaults:
       run:
         shell: bash
@@ -56,24 +61,49 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate exact public standalone PCS pair
+        if: inputs.test_profile == 'pcs-owner-pair'
+        env:
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_TREE: ${{ inputs.source_tree }}
+          FEEDS_LOCK: ${{ inputs.feeds_lock }}
+          TEST_PROFILE: ${{ inputs.test_profile }}
+        run: python3 -B scripts/pcs-pair/pins.py
+
       - name: Pull upstream ARM fastbuild base
         id: base
         env:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_TREE: ${{ inputs.source_tree }}
+          TEST_PROFILE: ${{ inputs.test_profile }}
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
           # Deliberately immutable even if the experimental branch moves.
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$TEST_PROFILE" == pcs-owner-pair ]]; then
+            # The explicit input is the candidate; shared source preparation
+            # starts at its exact ordinary public parent.
+            SOURCE_SHA=00c19b461335f074e895fbfb4f183d831d07a6b2
+            BUILDER_IMAGE=ghcr.io/w1700k/fastbuild_base@sha256:ceaf332cfa0161fe809049fd69c9f521d14079c150161e1f4667db39dab921a0
+            SEED_IMAGE=ghcr.io/w1700k/fastbuild_base@sha256:0d9d6be0c49d719cde6423baab4332c5e1ec1eba61565fd4a7561da563656de1
+          fi
           printf 'source_sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
           mkdir -p ghcache stcache dlcache openwrt_bin
           docker pull --platform linux/arm64 "$BUILDER_IMAGE"
           digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$BUILDER_IMAGE")"
           docker image inspect --format '{{.Architecture}}' "$BUILDER_IMAGE" | grep -qx arm64
-          seed_digest="$(docker buildx imagetools inspect "$SEED_IMAGE" | awk '$1=="Digest:" && !seen {print $2; seen=1}')"
-          [[ "$seed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          seed_pinned="${SEED_IMAGE%:*}@$seed_digest"
+          if [[ "$TEST_PROFILE" == pcs-owner-pair ]]; then
+            [[ "$digest" == "$BUILDER_IMAGE" ]]
+            seed_pinned="$SEED_IMAGE"
+            docker buildx imagetools inspect --raw "$seed_pinned" | jq -e \
+              '[.manifests[] | select(.platform.os=="linux" and .platform.architecture=="arm64") | .digest] == ["sha256:303e368aeba39ef7b3d4696bfcd355a0a18a6786d578b37744c283e1fd8e4b6c"]'
+          else
+            seed_digest="$(docker buildx imagetools inspect "$SEED_IMAGE" | awk '$1=="Digest:" && !seen {print $2; seen=1}')"
+            [[ "$seed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            seed_pinned="${SEED_IMAGE%:*}@$seed_digest"
+          fi
           [[ "$digest" =~ ^ghcr\.io/w1700k/fastbuild_base@sha256:[0-9a-f]{64}$ ]]
           printf 'base=%s\nseed=%s\n' "$digest" "$seed_pinned" >> "$GITHUB_OUTPUT"
           printf 'Fastbuild base: `%s`\n\nFastbuild seed: `%s`\n\n' "$digest" "$seed_pinned" >> "$GITHUB_STEP_SUMMARY"
@@ -93,7 +123,7 @@ jobs:
         env:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           SOURCE_SHA: ${{ steps.base.outputs.source_sha }}
-          SOURCE_TREE: ${{ inputs.source_tree }}
+          SOURCE_TREE: ${{ inputs.test_profile == 'pcs-owner-pair' && 'ae2d2339faa8a646faa1b3e3d05c9c0f52f71e94' || inputs.source_tree }}
           FEEDS_LOCK: ${{ inputs.feeds_lock }}
           TEST_PROFILE: ${{ inputs.test_profile }}
           BASE_PINNED: ${{ steps.base.outputs.base }}
@@ -126,7 +156,7 @@ jobs:
           ln -s /stcache staging_dir
 
           case "$TEST_PROFILE" in
-            stock) [[ ! -e scripts/testing/airoha-ap-bridge-policy.py && ! -e scripts/testing/airoha-hw-diag.py ]] ;;
+            stock|pcs-owner-pair) [[ ! -e scripts/testing/airoha-ap-bridge-policy.py && ! -e scripts/testing/airoha-hw-diag.py ]] ;;
             l2-vlan) [[ -f scripts/testing/airoha-ap-bridge-policy.py && ! -e scripts/testing/airoha-native-gdm4-hint.py && ! -e scripts/testing/airoha-hw-diag.py ]] ;;
             rebased) [[ -f scripts/testing/airoha-native-gdm4-hint.py && ! -e scripts/testing/airoha-hw-diag.py ]] ;;
             diagnostics) [[ -f scripts/testing/airoha-hw-diag.py && -f scripts/testing/airoha-npu-register-snapshot.py && -f scripts/testing/mt7996-wfdma-hw.py ]] ;;
@@ -244,6 +274,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" stcache ghcache dlcache
 
       - name: Restore completed exact-input verified result
+        if: inputs.test_profile != 'pcs-owner-pair'
         id: result
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
@@ -329,8 +360,60 @@ jobs:
           du -sh ghcache stcache dlcache
           df -h .
 
+      - name: Build and verify both standalone PCS images once
+        if: inputs.test_profile == 'pcs-owner-pair'
+        id: pcs_pair
+        env:
+          BUILDER_SHA: ${{ github.sha }}
+          BASE_PINNED: ${{ steps.base.outputs.base }}
+          SEED_PINNED: ${{ steps.base.outputs.seed }}
+          SEED_USED: ${{ steps.seed.outputs.used }}
+        run: |
+          docker cp scripts/pcs-pair DK:/tmp/pcs-pair-src
+          docker cp scripts/build-record.py DK:/tmp/pcs-pair-src/build-record.py
+          docker exec -u 0 -e BUILDER_SHA -e BASE_PINNED -e SEED_PINNED -e SEED_USED \
+            DK bash /tmp/pcs-pair-src/pair-build.sh
+          mkdir pcs-pair-artifact
+          docker cp DK:/tmp/pcs-pair-out/. pcs-pair-artifact/
+          (cd pcs-pair-artifact && sha256sum --strict -c SHA256SUMS)
+          python3 -B scripts/pcs-pair/proof.py verify-public-copy pcs-pair-artifact
+          jq -e '.outcome == "OWN_UBI2_PCS_PAIR_QUALIFIED_OFFLINE_NO_DEVICE" and .deployment_authorized == false and .physical_race_proven == false' pcs-pair-artifact/PAIR-RESULT.json
+          printf 'Paired own-ubi2 PCS build qualified offline. No device action or physical race claim.\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload exact ordinary baseline FIT
+        if: inputs.test_profile == 'pcs-owner-pair' && steps.pcs_pair.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: pcs-pair-artifact/w1700k-ubi-00c19b461335-sysupgrade.itb
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload exact standalone candidate FIT
+        if: inputs.test_profile == 'pcs-owner-pair' && steps.pcs_pair.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: pcs-pair-artifact/w1700k-ubi-40b82d22e755-sysupgrade.itb
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload bounded public paired evidence
+        if: inputs.test_profile == 'pcs-owner-pair' && steps.pcs_pair.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: w1700k-own-ubi2-pcs-pair-proof
+          path: |
+            pcs-pair-artifact/baseline
+            pcs-pair-artifact/candidate
+            pcs-pair-artifact/PAIR-RESULT.json
+            pcs-pair-artifact/SHA256SUMS
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Fastbuild OpenWrt
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'pcs-owner-pair' && steps.result.outputs.cache-hit != 'true'
         run: |
           docker exec -u 0 -i DK bash -euo pipefail <<'DKR'
           cd /bld/openwrt
@@ -349,7 +432,7 @@ jobs:
           DKR
 
       - name: Test the actual prepared VLAN bridge and mt76 source
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'pcs-owner-pair' && steps.result.outputs.cache-hit != 'true'
         env:
           TEST_PROFILE: ${{ inputs.test_profile }}
         run: |
@@ -425,7 +508,7 @@ jobs:
           DKR
 
       - name: Verify the single sysupgrade image
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'pcs-owner-pair' && steps.result.outputs.cache-hit != 'true'
         id: image
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
@@ -451,7 +534,7 @@ jobs:
           printf '\nFirmware: `%s`\n\nSHA-256: `%s`\n' "$name" "${sum%% *}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record this build's inputs and installed packages
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'pcs-owner-pair' && steps.result.outputs.cache-hit != 'true'
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
@@ -478,6 +561,7 @@ jobs:
           done
 
       - name: Seal and verify exact-input result and provenance
+        if: inputs.test_profile != 'pcs-owner-pair'
         id: final
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
@@ -537,6 +621,7 @@ jobs:
           PYVERIFY
 
       - name: Upload the raw sysupgrade ITB only
+        if: inputs.test_profile != 'pcs-owner-pair'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: ${{ steps.final.outputs.path }}
@@ -545,6 +630,7 @@ jobs:
           retention-days: 30
 
       - name: Upload the matching build record (no binaries or package feeds)
+        if: inputs.test_profile != 'pcs-owner-pair'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: w1700k-build-record-${{ steps.source.outputs.sha }}
@@ -559,7 +645,7 @@ jobs:
           retention-days: 30
 
       - name: Save completed verified exact-input result
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'pcs-owner-pair' && steps.result.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:
@@ -569,13 +655,13 @@ jobs:
           key: 'w1700k-verified-itb-v2-${{ steps.source.outputs.result_key }}'
 
       - name: Retain only native host/toolchain staging
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'pcs-owner-pair' && steps.result.outputs.cache-hit != 'true'
         run: |
           sudo find stcache -mindepth 1 -maxdepth 1 ! -name host ! -name 'toolchain-*' -exec rm -rf -- {} +
           sudo chown -R "$(id -u):$(id -g)" ghcache stcache dlcache
 
       - name: Save matching native host/toolchain cache
-        if: steps.result.outputs.cache-hit != 'true' && steps.host_cache.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'pcs-owner-pair' && steps.result.outputs.cache-hit != 'true' && steps.host_cache.outputs.cache-hit != 'true'
         # Upstream now compresses host staging at level 9. The compiler-cache
         # entries and downloads are already compressed, so do not spend extra
         # CPU recompressing those archives at the same higher level.
@@ -588,7 +674,7 @@ jobs:
           key: 'w1700k-native-host-arm64-v2-${{ steps.source.outputs.host_key }}'
 
       - name: Save compiler cache
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'pcs-owner-pair' && steps.result.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:
@@ -596,7 +682,7 @@ jobs:
           key: 'w1700k-ccache-arm64-aarch64-v2-${{ github.run_id }}-${{ github.run_attempt }}'
 
       - name: Save source downloads
-        if: steps.result.outputs.cache-hit != 'true'
+        if: inputs.test_profile != 'pcs-owner-pair' && steps.result.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:
