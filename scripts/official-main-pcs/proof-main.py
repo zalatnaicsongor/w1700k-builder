@@ -87,6 +87,7 @@ def select_profile():
 def selected_config(configfile):
  lines=configfile.read_text().splitlines();s=set(lines)
  mandatory={'CONFIG_DEVEL=y','CONFIG_AUTOREMOVE=y','CONFIG_EXTERNAL_TOOLCHAIN=y','CONFIG_EXTERNAL_TOOLCHAIN_LIBC_USE_MUSL=y','CONFIG_EXTERNAL_GCC_VERSION="15.3.0"','CONFIG_BPF_TOOLCHAIN_HOST=y',f'CONFIG_BPF_TOOLCHAIN_HOST_PATH="{p.BPF_HOST}"','CONFIG_TARGET_airoha=y','CONFIG_TARGET_airoha_an7581=y','CONFIG_TARGET_airoha_an7581_DEVICE_gemtek_w1700k-ubi=y','CONFIG_TARGET_ROOTFS_SQUASHFS=y','CONFIG_PACKAGE_airoha-en7581-npu-firmware=y','CONFIG_PACKAGE_airoha-en7581-mt7996-npu-firmware=y'}
+ mandatory|={f'CONFIG_PACKAGE_{name}=y' for name in p.REQUIRED_PROFILE_PACKAGES}
  need(mandatory<=s,'actual normal defconfig missing '+','.join(sorted(mandatory-s)))
  need([l for l in lines if re.fullmatch(r'CONFIG_TARGET_airoha_an7581_DEVICE_.+=y',l)]==['CONFIG_TARGET_airoha_an7581_DEVICE_gemtek_w1700k-ubi=y'],'not sole target profile')
  need('CONFIG_TARGET_MULTI_PROFILE=y' not in s and 'CONFIG_TARGET_ALL_PROFILES=y' not in s and 'CONFIG_CCACHE=y' not in s,'unexpected multiple boards or cache')
@@ -149,12 +150,25 @@ def rom_proof(fit,hostbin,manifest):
    fw[n]={'sha256':bytes_sha(actual),'bytes':len(actual),'actual_rom_path':actualpath,'matches_pinned_public_archive':True}
   for name in ('airoha-en7581-npu-firmware','airoha-en7581-mt7996-npu-firmware'):
    need(re.search(r'^'+re.escape(name)+r'(?:\s+-)?\s+20261124-r7\s*$',manifest,re.M),'actual package manifest missing stock firmware '+name)
+  phy={}
+  for name in p.REQUIRED_PHY_PACKAGES:
+   need(re.search(r'^'+re.escape(name)+r'(?:\s+-)?\s+\S+\s*$',manifest,re.M),'actual package manifest missing required Realtek component '+name)
+  for rel in ('modules/'+p.KERNEL+'/realtek.ko','firmware/rtl8261n.bin','firmware/rtl8264b.bin','firmware/rtl_nic/rtl8261c.bin'):
+   try:actual=cat('lib/'+rel);actualpath='lib/'+rel
+   except subprocess.CalledProcessError:
+    actualpath='usr/lib/'+rel;actual=cat(actualpath)
+   need(0<len(actual)<32*1024*1024,'actual ROM Realtek component empty or oversized '+rel)
+   if rel.endswith('.ko'):
+    need(actual[:6]==b'\x7fELF\x02\x01' and actual[16:20]==b'\x01\x00\xb7\x00','actual ROM Realtek module is not ARM64 ET_REL')
+   phy[rel]={'sha256':bytes_sha(actual),'bytes':len(actual),'actual_rom_path':actualpath}
+  autoload=cat('etc/modules.d/18-phy-realtek');need(autoload.split()==[b'realtek'],'actual ROM Realtek early autoload entry missing')
+  phy['autoload']={'sha256':bytes_sha(autoload),'bytes':len(autoload),'actual_rom_path':'etc/modules.d/18-phy-realtek'}
   metadata=pathlib.Path(td)/'fwtool.json';cmd(hostbin/'fwtool','-i',metadata,fit)
   mj=json.loads(metadata.read_bytes());devs=mj.get('supported_devices',[])+mj.get('new_supported_devices',[])
   need(p.BOARD in devs and str(mj.get('compat_version'))=='2.0','actual W1700K FIT board/compat metadata differs')
   ver=mj['version'];need(ver.get('target')==p.TARGET and p.SOURCE[:8] in ver.get('revision',''),'actual FIT revision/target differs')
   write_exact(metadata,result()/'proof/fwtool.json')
-  return payload,{'payloads':records,'rom_revision':match[1].strip(),'metadata_revision':ver['revision'],'actual_stock_npu':fw,'board':p.BOARD,'compat_version':'2.0'}
+  return payload,{'payloads':records,'rom_revision':match[1].strip(),'metadata_revision':ver['revision'],'actual_stock_npu':fw,'actual_realtek_phy':phy,'board':p.BOARD,'compat_version':'2.0'}
 def final():
  r=root();out=result();raw=json.loads((out/'proof/RAW-EXPORT.json').read_bytes());need(raw['world_or_exit_rc']==0,'normal build did not return success')
  fit=out/'image'/p.FIT;need(fit.is_file(),'actual raw sysupgrade not exported before qualification')
@@ -162,6 +176,7 @@ def final():
  n=one(r.glob('build_dir/target-*/linux-airoha_an7581/linux-'+p.KERNEL),'actual prepared .71 kernel')
  stage=one(r.glob('staging_dir/target-*/kernel.version'),'actual kernel ABI staging file')
  cfg=n/'.config';need(set(p.BUILTINS)<=set(cfg.read_text().splitlines()),'main expected PCS/FE/NPU/DSA/clock built-in topology differs')
+ need('CONFIG_REALTEK_PHY=m' in cfg.read_text().splitlines(),'normal Realtek PHY module missing from actual kernel config')
  abi=kernel_abi(manifest,(n/'.vermagic').read_text(),stage.read_text());write_exact(cfg,out/'proof/compiled-kernel.config')
  post=(HERE/'SELECTED-POST.sha256').read_text();need(sha(HERE/'SELECTED-POST.sha256')==p.SELECTED_POST_SHA,'selected public source manifest differs')
  selected={}

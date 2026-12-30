@@ -42,7 +42,11 @@ tc=(/external-toolchain/openwrt-toolchain*/toolchain-*)
 export TOOLCHAIN_DIR="${tc[0]}"
 python3 "$D/proof-main.py" compiler
 # Exact upstream CI external-container path. Then select only the target profile.
-printf 'CONFIG_DEVEL=y\nCONFIG_AUTOREMOVE=y\n' > .config
+# The helper itself inflates .config via make defconfig. Select the sole W1700K
+# before that first solve, not the default EVB whose explicit package n values
+# would otherwise survive the subsequent profile change.
+cp "$D/PROFILE-SEED.config" .config
+printf 'CONFIG_AUTOREMOVE=y\nCONFIG_BPF_TOOLCHAIN_HOST_PATH="%s"\n' /prebuilt_tools/staging_dir/host/llvm-bpf >> .config
 ./scripts/ext-toolchain.sh --toolchain "$TOOLCHAIN_DIR" --overwrite-config --config airoha/an7581
 python3 "$D/proof-main.py" select-profile
 make defconfig

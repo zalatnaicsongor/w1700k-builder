@@ -17,7 +17,7 @@ KERNEL_TAR_SHA='d11c81147c62c5e79497a5b21c53e157cc76ffca768b677f52d8433664896536
 TARGET='airoha/an7581'
 DEVICE='gemtek_w1700k-ubi'
 BOARD='gemtek,w1700k-ubi'
-PROFILE_SHA='48c982fdfb9d807c1cbe527c3d6aa53790d184089af851475dd34376b5e39a9d'
+PROFILE_SHA='4f9de23cf450b06812fc8f24f15424feae9c2ddc80c1a344a278e65ce5c41c41'
 FEEDS_SHA='921182e06771443bf6b4f55913e4b37f3a36af90254d9a8c1eafabcf185f3bff'
 GIB=1024**3
 PARENT_TREE='0b6c8512ef1d7cf84fe6ff6ca468bafe9d558ed9'
@@ -33,6 +33,8 @@ FIRMWARE_SHA='2cabe10253005f55bf4bbc0ebb25c0964d66f7c4121ffa47853ff1e70ea1aa54'
 FIT='openwrt-airoha-an7581-gemtek_w1700k-ubi-squashfs-sysupgrade.itb'
 MANIFEST='openwrt-airoha-an7581-gemtek_w1700k-ubi.manifest'
 BUILTINS=('CONFIG_NET_AIROHA=y','CONFIG_NET_AIROHA_NPU=y','CONFIG_NET_DSA_MT7530=y','CONFIG_PCS_AIROHA=y','CONFIG_PCS_AIROHA_AN7581=y','CONFIG_COMMON_CLK_EN7523=y')
+REQUIRED_PROFILE_PACKAGES=('fitblk','kmod-hwmon-nct7802','kmod-mt7996-firmware','wpad-basic-mbedtls','rtl826x-firmware','rtl8261c-firmware','kmod-phy-realtek')
+REQUIRED_PHY_PACKAGES=('kmod-phy-realtek','rtl826x-firmware','rtl8261c-firmware')
 FIRMWARE_FILES=('en7581_npu_data.bin','en7581_npu_rv32.bin','en7581_MT7996_npu_data.bin','en7581_MT7996_npu_rv32.bin')
 # Proposed standard hosted ephemeral VM admission derived from actual observed complete ordinary target footprint,
 # the official prebuilt+AUTOREMOVE workflow, and explicit reserve; not a measured hosted peak.
