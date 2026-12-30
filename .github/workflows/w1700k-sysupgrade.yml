@@ -1,4 +1,4 @@
-name: Build W1700K UBI sysupgrade (fastbuild)
+name: Build W1700K UBI sysupgrade (AFC qualification)
 
 'on':
   workflow_dispatch:
@@ -25,6 +25,14 @@ name: Build W1700K UBI sysupgrade (fastbuild)
           - l2-vlan
           - rebased
           - diagnostics
+      afc_mode:
+        description: AFC compile selection; does not authorize radio operation
+        required: true
+        default: 'on'
+        type: choice
+        options:
+          - 'off'
+          - 'on'
       feeds_lock:
         description: Optional JSON object of feed names to exact commit SHAs (empty resolves once)
         required: false
@@ -44,7 +52,7 @@ env:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/dot/afc-qualification-20261230'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
     defaults:
@@ -64,6 +72,10 @@ jobs:
           SOURCE_TREE: ${{ inputs.source_tree }}
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          # This isolated qualification branch is for the reviewed AFC draft only.
+          [[ "$SOURCE_BRANCH" == dot/afc-gpsd-poc ]]
+          [[ "$SOURCE_SHA" == 9780ed201c2747e565bf0c74c6c6cddcc3ecf17c ]]
+          [[ "$SOURCE_TREE" == de06c0552c3d0e800482877bc4cebeaa065c6b64 ]]
           # Deliberately immutable even if the experimental branch moves.
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]]
           printf 'source_sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
@@ -96,11 +108,13 @@ jobs:
           SOURCE_TREE: ${{ inputs.source_tree }}
           FEEDS_LOCK: ${{ inputs.feeds_lock }}
           TEST_PROFILE: ${{ inputs.test_profile }}
+          AFC_MODE: ${{ inputs.afc_mode }}
           BASE_PINNED: ${{ steps.base.outputs.base }}
           SEED_PINNED: ${{ steps.base.outputs.seed }}
         run: |
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
-          docker exec -u 0 -i -e SOURCE_BRANCH -e SOURCE_SHA -e SOURCE_TREE -e FEEDS_LOCK -e TEST_PROFILE DK bash -euo pipefail <<'DKR'
+          [[ "$TEST_PROFILE" == stock && ( "$AFC_MODE" == on || "$AFC_MODE" == off ) ]]
+          docker exec -u 0 -i -e SOURCE_BRANCH -e SOURCE_SHA -e SOURCE_TREE -e FEEDS_LOCK -e TEST_PROFILE -e AFC_MODE DK bash -euo pipefail <<'DKR'
           export GIT_TERMINAL_PROMPT=0
           cd /bld/openwrt
           git config --global --add safe.directory /bld/openwrt
@@ -194,6 +208,13 @@ jobs:
           PYLOCK
 
           cp /bld/user/ubi2/config.diff .config
+          # Select AFC at compile time only; ordinary LPI remains the runtime default.
+          sed -i -E '/^(# )?CONFIG_(WPA_AFC_SUPPORT|PACKAGE_afcd)(=| is not set)/d' .config
+          if [[ "$AFC_MODE" == on ]]; then
+            printf '%s\n' CONFIG_WPA_AFC_SUPPORT=y CONFIG_PACKAGE_afcd=m >> .config
+          else
+            printf '%s\n' '# CONFIG_WPA_AFC_SUPPORT is not set' '# CONFIG_PACKAGE_afcd is not set' >> .config
+          fi
           # Retain upstream fastbuild's profile (including all kmods for staging compatibility),
           # but don't offer attended upgrades from somebody else's published artifacts.
           sed -i -E '/^CONFIG_PACKAGE_(attendedsysupgrade-common|luci-app-attendedsysupgrade|owut)=[ym]$/d' .config
@@ -215,6 +236,13 @@ jobs:
           grep -qx 'CONFIG_TARGET_airoha_an7581_DEVICE_gemtek_w1700k-ubi=y' .config
           grep -qx 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' .config
           grep -qx 'CONFIG_CCACHE=y' .config
+          grep -qx 'CONFIG_PACKAGE_kmod-mt7996e=y' .config
+          if [[ "$AFC_MODE" == on ]]; then
+            grep -qx 'CONFIG_WPA_AFC_SUPPORT=y' .config
+            grep -qx 'CONFIG_PACKAGE_afcd=m' .config
+          else
+            if grep -Eq '^CONFIG_(WPA_AFC_SUPPORT|PACKAGE_afcd)=[ym]$' .config; then exit 1; fi
+          fi
           for pkg in luci luci-app-airoha-flowsense luci-app-airoha-npu luci-app-mlo \
             luci-app-w1700k-fancontrol luci-app-wifi7 wpad-openssl; do
             grep -qx "CONFIG_PACKAGE_$pkg=y" .config || {
@@ -243,7 +271,8 @@ jobs:
           sudo find stcache -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           sudo chown -R "$(id -u):$(id -g)" stcache ghcache dlcache
 
-      - name: Restore completed exact-input verified result
+      - name: Restore completed exact-input verified result (disabled for fresh AFC proof)
+        if: ${{ false }}
         id: result
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
@@ -330,9 +359,12 @@ jobs:
           df -h .
 
       - name: Fastbuild OpenWrt
+        id: world
         if: steps.result.outputs.cache-hit != 'true'
         run: |
-          docker exec -u 0 -i DK bash -euo pipefail <<'DKR'
+          set -o pipefail
+          mkdir -p raw-afc-proof
+          docker exec -u 0 -i DK bash -euo pipefail <<'DKR' 2>&1 | tee raw-afc-proof/world.log
           cd /bld/openwrt
           umask 022
           export TAR_OPTIONS="--no-same-permissions" FORCE_UNSAFE_CONFIGURE=1
@@ -342,11 +374,43 @@ jobs:
           if [[ -x staging_dir/host/bin/ccache ]]; then staging_dir/host/bin/ccache -d /ghcache -z || true; fi
           time make -j8 download ARTIFACTS=
           # Use the warmed toolchain, downloads and compiler cache. ARTIFACTS= excludes auxiliary boot artifacts.
-          if ! time make -j"$(($(nproc)+1))" V=c ARTIFACTS=; then
-            make -j1 V=s ARTIFACTS=
-          fi
+          time make -j"$(($(nproc)+1))" V=sc ARTIFACTS=
           staging_dir/host/bin/ccache -d /ghcache -sz || true
           DKR
+
+      - name: Preserve raw AFC package and kernel compile products
+        if: ${{ !cancelled() && steps.world.outcome == 'success' }}
+        env:
+          AFC_MODE: ${{ inputs.afc_mode }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          SOURCE_TREE: ${{ inputs.source_tree }}
+          BASE_PINNED: ${{ steps.base.outputs.base }}
+          SEED_PINNED: ${{ steps.base.outputs.seed }}
+        run: bash scripts/afc-hosted-proof.sh capture
+
+      - name: Upload raw AFC products before verification
+        if: ${{ always() && !cancelled() && steps.world.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: afc-raw-${{ inputs.afc_mode }}-${{ steps.source.outputs.sha }}
+          path: raw-afc-proof/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Verify actual AFC kernel and radio-guard package link evidence
+        if: ${{ success() && steps.world.outcome == 'success' }}
+        env:
+          AFC_MODE: ${{ inputs.afc_mode }}
+        run: bash scripts/afc-hosted-proof.sh verify
+
+      - name: Upload AFC package qualification evidence
+        if: ${{ always() && !cancelled() && steps.world.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: afc-qualification-${{ inputs.afc_mode }}-${{ steps.source.outputs.sha }}
+          path: afc-qualification/
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Test the actual prepared VLAN bridge and mt76 source
         if: steps.result.outputs.cache-hit != 'true'
@@ -558,8 +622,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Save completed verified exact-input result
-        if: steps.result.outputs.cache-hit != 'true'
+      - name: Save completed verified exact-input result (disabled for AFC evidence lane)
+        if: ${{ false }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         continue-on-error: true
         with:
