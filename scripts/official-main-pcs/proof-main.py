@@ -185,10 +185,18 @@ def final():
  tc=tcinfo();objcopy=pathlib.Path(tc['objcopy']);ar=pathlib.Path(tc['ar'])
  arch=n/'drivers/net/pcs/airoha/built-in.a';members=cmd(ar,'t',arch,cwd=n).splitlines()
  compiled={}
- log=out/'proof/build-logs/target/linux/compile.txt';rows=compile_lines(log.read_text(errors='replace'))
+ log=out/'proof/build-logs/target/linux/compile.txt'
+ # Normal OpenWrt quiet Kbuild need not print CC lines. Preserve actual rows,
+ # but retain all mandatory selected object, saved command and linked checks.
+ rows=compile_lines(log.read_text(errors='replace'),required=False)
  for ob in OBJECTS:
   f=n/ob;name=pathlib.Path(ob).name;need(sum(pathlib.PurePosixPath(m).name==name for m in members)==1,'actual built-in archive member absent/ambiguous '+ob)
-  cc=f.parent/('.'+f.name+'.cmd');proof=command_proof(read(cc,8*1024*1024),ob);compiled[ob]={'object':rec(f),'cmd':write_exact(cc,out/'proof/kbuild'/cc.name),'actual_compile_log_lines':rows[ob],**proof}
+  cc=f.parent/('.'+f.name+'.cmd')
+  # Non-hidden artifact names preserve original bytes even on later proof failure.
+  compiled[ob]={'object':write_exact(f,out/'proof/kbuild'/f.name),'cmd':write_exact(cc,out/'proof/kbuild'/cc.name.lstrip('.')),'actual_compile_log_lines':rows[ob]}
+ for ob in OBJECTS:
+  cc=(n/ob).parent/('.'+pathlib.Path(ob).name+'.cmd')
+  compiled[ob].update(command_proof(read(cc,8*1024*1024),ob))
  # Probe and release callback are address-taken; inline hold path is proven by actual probe object, not required as an emitted symbol.
  symbols=[]
  for ob,names in ((OBJECTS[0],('airoha_pcs_probe','airoha_pcs_release_probe_mac_reset','airoha_pcs_pre_config')),(OBJECTS[1],('an7581_pcs_bringup',))):

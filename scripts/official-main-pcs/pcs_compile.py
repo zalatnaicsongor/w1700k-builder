@@ -21,10 +21,11 @@ def command_proof(raw,obj):
  need(deps.count(HEADER)==1,'selected private PCS header not in exact Kbuild dependency stanza: '+obj)
  return {'source':src,'header':HEADER,'saved_compile_output_and_source_match':True,'private_header_dependency':True}
 
-def compile_lines(log):
+def compile_lines(log, required=True):
  rows={}
  for obj in OBJECTS:
   # Normal Linux Kbuild V=s log CC action shape.
   pat=re.compile(r'^\s*CC\s+'+re.escape(obj)+r'\s*$');matches=[i for i,l in enumerate(log.splitlines(),1) if pat.fullmatch(l)]
-  need(matches,'normal-world log lacks actual selected CC object: '+obj);rows[obj]=matches
+  if required:need(matches,'normal-world log lacks actual selected CC object: '+obj)
+  rows[obj]=matches
  return rows
