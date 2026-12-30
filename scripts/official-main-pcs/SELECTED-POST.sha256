@@ -1,0 +1,6 @@
+9d4e819b7bc4d9dffe871e2f8060e4a96edf1569f547d4188e21503deca0f260  drivers/net/pcs/airoha/Kconfig
+1346dcb3436bc291f2dc80312d7b14ab925e6c31fc60070fd56515303addf06d  drivers/net/pcs/airoha/Makefile
+ef8426704f2f2eeade6e829bf9d041c3ff7ff07e4ba496b109ac7b71c1a1acd7  drivers/net/pcs/airoha/pcs-airoha-common.c
+0f73ffccefc87b28033de343ad4e1eda83ecea4ccb9ffe48d416d8e8c6830dbb  drivers/net/pcs/airoha/pcs-airoha.h
+f623d26eca08c364b255c0b4f70bd5e563d25b7eb437747f0b5585cfbf720a71  drivers/net/pcs/airoha/pcs-an7581.c
+c0343a30fb122aaf3d77d73bb6cee957949d395fa8dc011e15fb2fde22fa379a  drivers/net/pcs/airoha/pcs-an7583.c

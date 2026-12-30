@@ -606,3 +606,43 @@ jobs:
       - name: Remove build container
         if: always()
         run: docker rm -f DK >/dev/null 2>&1 || true
+
+  # Isolated public stock main PCS proof. The pre-existing main job is unchanged.
+  official_main_pcs:
+    if: github.ref == 'refs/heads/dot/official-main-pcs-pr2-1647d9f9'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact dedicated builder topic
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Build exact stock official-main W1700K and verify result
+        env:
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_TREE: ${{ inputs.source_tree }}
+          TEST_PROFILE: ${{ inputs.test_profile }}
+          FEEDS_LOCK: ${{ inputs.feeds_lock }}
+        run: python3 -B scripts/official-main-pcs/host-run.py
+
+      - name: Preserve bounded actual result (even on failure)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: w1700k-official-main-pcs-pr2-proof-1647d9f9
+          path: official-main-pcs-result/proof/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Preserve all emitted raw W1700K FITs (qualification separate)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: w1700k-official-main-pcs-pr2-1647d9f9-raw
+          path: official-main-pcs-result/image/*.itb
+          if-no-files-found: warn
+          retention-days: 7
